@@ -1,0 +1,30 @@
+# 지식 그래프(Neo4j) 온톨로지 — 단일 출처.
+# 코드(app/graph/*.py)와의 일치는 apps/api/tests/test_ontology_code_consistency.py가 강제한다.
+# 변경 방법: docs/ONTOLOGY_AUDIT.md
+version: 1
+
+classes:
+  Document:       { key: id }
+  FailureBucket:  { key: id }
+  Component:      { key: canonical_name }
+  BusinessEntity: { key: id }
+  UnresolvedPage: { key: external_id, kind: placeholder }  # 코퍼스에 없는 부모 페이지 자리표시
+  GraphMeta:      { key: key, kind: meta }                 # generation 마커 등 운영 메타
+
+relations:
+  # 저장 방향이 뒤집혀 있다: (부모)-[:PARENT_OF]->(자식 Document)
+  PARENT_OF:       { from: [Document, UnresolvedPage], to: [Document] }
+  HAS_COMPONENT:   { from: [Document], to: [Component] }
+  MENTIONS_ENTITY: { from: [Document], to: [BusinessEntity] }
+  REFERENCES:      { from: [Document, FailureBucket], to: [Document] }
+  HAS_EVIDENCE:    { from: [FailureBucket], to: [Document] }
+  SIMILAR_TO:      { from: [FailureBucket], to: [FailureBucket] }
+
+constraints:
+  - { id: C-DOC-SOURCE-TYPE, kind: required_property, class: Document,
+      property: source_type, severity: warn }
+  - { id: C-FB-NAME, kind: required_property, class: FailureBucket,
+      property: bucket_name, severity: warn }
+  # 모든 관계는 tag(EXTRACTED|INFERRED)를 가져야 한다.
+  - { id: C-REL-TAG, kind: rel_property_in, property: tag,
+      values: [EXTRACTED, INFERRED], severity: warn }

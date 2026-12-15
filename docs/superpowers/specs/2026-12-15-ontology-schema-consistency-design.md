@@ -8,9 +8,10 @@
 
 citec-kb의 Neo4j 그래프(`apps/api/app/graph/`)에는 암묵적 온톨로지가 이미 있다.
 
-- 노드: `Document`, `Component`, `BusinessEntity`, `FailureBucket`, `IssueFrame`, `UnresolvedPage`
-- 관계: `PARENT_OF`, `HAS_COMPONENT`, `MENTIONS_ENTITY`, `REFERENCES`, `HAS_FRAME`
-- 관계 출처 구분: `EXTRACTED` / `INFERRED`
+- 노드: `Document`, `FailureBucket`, `Component`, `BusinessEntity`, `UnresolvedPage`, `GraphMeta`(운영 메타)
+- 관계: `PARENT_OF`(저장 방향: 부모→자식), `HAS_COMPONENT`, `MENTIONS_ENTITY`, `REFERENCES`, `HAS_EVIDENCE`, `SIMILAR_TO`
+- 관계 속성: `tag`(`EXTRACTED`/`INFERRED`), `extractor_version`, `generation`
+- `IssueFrame`은 Postgres 전용이며 그래프 노드가 아니다(2026-10-07 지식 그래프 설계).
 
 이 구조는 `extract.py`와 `neo4j_client.py`의 문자열 상수로만 존재한다. 위계, 도메인/레인지 제약, 필수 관계 규칙이 없고, 위반을 검출하는 수단은 `scripts/verify/ghost_node_audit.py`(ghost 노드)뿐이다.
 
@@ -49,33 +50,39 @@ apps/api/app/ontology/
 scripts/verify/ontology_audit.py   # CLI, JSON/마크다운 리포트
 ```
 
-## 5. 스키마 초안
-
-`확인필요` 항목은 구현 1단계에서 실제 Neo4j 분포와 대조해 확정한다.
+## 5. 스키마 v1 (코드 조사로 확정)
 
 ```yaml
+# 지식 그래프(Neo4j) 온톨로지 — 단일 출처.
+# 코드(app/graph/*.py)와의 일치는 apps/api/tests/test_ontology_code_consistency.py가 강제한다.
+# 변경 방법: docs/ONTOLOGY_AUDIT.md
 version: 1
+
 classes:
-  Document:        { key: id }
-  Component:       { key: canonical_name }
-  BusinessEntity:  { key: id }
-  FailureBucket:   { key: id }
-  IssueFrame:      { key: id }        # 확인필요: 그래프 노드인지, PG 테이블만인지
-  UnresolvedPage:  { key: id, kind: placeholder }   # 확인필요: 키 이름
+  Document:       { key: id }
+  FailureBucket:  { key: id }
+  Component:      { key: canonical_name }
+  BusinessEntity: { key: id }
+  UnresolvedPage: { key: external_id, kind: placeholder }  # 코퍼스에 없는 부모 페이지 자리표시
+  GraphMeta:      { key: key, kind: meta }                 # generation 마커 등 운영 메타
 
 relations:
-  PARENT_OF:       { from: [Document], to: [Document, UnresolvedPage] }
-  HAS_COMPONENT:   { from: [Document, FailureBucket], to: [Component] }  # 확인필요
+  # 저장 방향이 뒤집혀 있다: (부모)-[:PARENT_OF]->(자식 Document)
+  PARENT_OF:       { from: [Document, UnresolvedPage], to: [Document] }
+  HAS_COMPONENT:   { from: [Document], to: [Component] }
   MENTIONS_ENTITY: { from: [Document], to: [BusinessEntity] }
-  REFERENCES:      { from: [Document], to: [Document] }
-  HAS_FRAME:       { from: [Document], to: [IssueFrame] }                # 확인필요
-  # 공통 속성: provenance in {EXTRACTED, INFERRED}
+  REFERENCES:      { from: [Document, FailureBucket], to: [Document] }
+  HAS_EVIDENCE:    { from: [FailureBucket], to: [Document] }
+  SIMILAR_TO:      { from: [FailureBucket], to: [FailureBucket] }
 
 constraints:
-  - { id: C-FB-COMPONENT, kind: required_relation, class: FailureBucket,
-      relation: HAS_COMPONENT, severity: warn }    # 확인필요: 먼저 실측
-  - { id: C-REL-PROVENANCE, kind: required_property, on: all_relations,
-      property: provenance, severity: warn }
+  - { id: C-DOC-SOURCE-TYPE, kind: required_property, class: Document,
+      property: source_type, severity: warn }
+  - { id: C-FB-NAME, kind: required_property, class: FailureBucket,
+      property: bucket_name, severity: warn }
+  # 모든 관계는 tag(EXTRACTED|INFERRED)를 가져야 한다.
+  - { id: C-REL-TAG, kind: rel_property_in, property: tag,
+      values: [EXTRACTED, INFERRED], severity: warn }
 ```
 
 원칙: 규칙마다 `severity`(info/warn/error)를 둔다. 스키마에 `version`을 둔다. RCA 관계는 이 스키마에 항목만 추가하면 되는 구조로 둔다.
@@ -85,7 +92,7 @@ constraints:
 1. 미정의 라벨/관계 (`UNDECLARED_LABEL`, `UNDECLARED_REL`)
 2. 도메인/레인지 위반 (`DOMAIN_RANGE:<REL>`)
 3. 고유 키 누락/중복
-4. 필수 관계/속성 누락 (constraints)
+4. 필수 관계/속성 누락 (constraints) (v1 스키마는 `required_relation`을 쓰지 않는다. 코드로 뒷받침되는 불변식이 아직 없다)
 5. ghost/Unresolved 노드 (`GHOST_NODE`, 기존 감사 로직 재사용)
 
 ## 7. 리포트
