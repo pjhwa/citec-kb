@@ -4,14 +4,15 @@
 위반 샘플)를 한 쌍으로 가진다. 라벨/관계/속성 이름은 loader가 식별자 형태를
 검증한 값만 f-string으로 끼워 넣고, 값(리스트 등)은 모두 파라미터로 바인딩한다.
 sync를 막지 않는다 — 결과는 리포트로만 쓰인다.
+
+DUPLICATE_KEY의 count는 중복된 키 값의 개수(distinct)이지 초과 노드 수가 아니다.
 """
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, field
 
-from app.ontology.loader import Schema
+from app.ontology.loader import WRITE_KEYWORD_RE, Schema
 
 
 @dataclass(frozen=True)
@@ -23,9 +24,7 @@ class Rule:
     params: dict = field(default_factory=dict)
 
 
-_WRITE_RE = re.compile(
-    r"\b(MERGE|CREATE|SET|DELETE|DETACH|REMOVE|DROP|CALL|LOAD|FOREACH)\b", re.IGNORECASE
-)
+_WRITE_RE = WRITE_KEYWORD_RE  # 로더와 단일 출처
 
 
 def assert_read_only(query: str) -> None:

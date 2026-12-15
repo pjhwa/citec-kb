@@ -200,3 +200,29 @@ def test_duplicate_yaml_keys_are_rejected(tmp_path, text):
     f.write_text(text, encoding="utf-8")
     with pytest.raises(SchemaError, match="duplicate"):
         load_schema(f)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda d: d["classes"].update({"Call": {"key": "id"}}),
+        lambda d: d["classes"]["Document"].update({"key": "set"}),
+        lambda d: d["relations"].update(
+            {"CREATE": {"from": ["Document"], "to": ["Component"]}}),
+        lambda d: d["constraints"].append(
+            {"id": "C", "kind": "required_property", "class": "Document", "property": "Delete"}),
+    ],
+)
+def test_write_keyword_identifiers_are_rejected(mutate):
+    data = _base()
+    mutate(data)
+    with pytest.raises(SchemaError, match="reserved write keyword"):
+        parse_schema(data)
+
+
+def test_identifiers_merely_containing_a_keyword_are_accepted():
+    data = _base()
+    data["classes"]["Settings"] = {"key": "Created"}
+    data["constraints"].append(
+        {"id": "C", "kind": "required_property", "class": "Settings", "property": "setup"})
+    assert "Settings" in parse_schema(data).classes

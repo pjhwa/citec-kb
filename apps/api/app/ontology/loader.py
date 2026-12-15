@@ -15,6 +15,12 @@ from typing import Any
 import yaml
 
 IDENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+# 쓰기 Cypher 키워드. 검증기의 읽기 전용 검사(assert_read_only)와 같은 목록을
+# 쓰므로(단일 출처) 식별자로도 금지한다 — 아니면 검증기가 닫힌 채 실패한다.
+WRITE_KEYWORDS = (
+    "MERGE", "CREATE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "CALL", "LOAD", "FOREACH",
+)
+WRITE_KEYWORD_RE = re.compile(r"\b(" + "|".join(WRITE_KEYWORDS) + r")\b", re.IGNORECASE)
 SEVERITIES = ("info", "warn", "error")
 CLASS_KINDS = ("entity", "placeholder", "meta")
 CONSTRAINT_KINDS = ("required_property", "required_relation", "rel_property_in")
@@ -68,6 +74,8 @@ class Schema:
 def _ident(value: Any, what: str) -> str:
     if not isinstance(value, str) or not IDENT_RE.fullmatch(value):
         raise SchemaError(f"{what}: invalid identifier {value!r}")
+    if value.upper() in WRITE_KEYWORDS:
+        raise SchemaError(f"{what}: identifier {value!r} is a reserved write keyword")
     return value
 
 
