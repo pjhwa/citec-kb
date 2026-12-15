@@ -11,6 +11,7 @@ DUPLICATE_KEY의 count는 중복된 키 값의 개수(distinct)이지 초과 노
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from typing import Any
 
 from app.ontology.loader import WRITE_KEYWORD_RE, Schema
 
@@ -180,3 +181,58 @@ def build_rules(schema: Schema) -> list[Rule]:
         *_constraint_rules(schema),
         _ghost_rule(),
     ]
+
+
+@dataclass
+class RuleResult:
+    id: str
+    severity: str
+    count: int
+    samples: list[dict[str, Any]]
+    error: str | None = None
+
+
+def _wrap(text: str, timeout_s: float):
+    """neo4j 드라이버가 있으면 서버측 타임아웃이 걸린 Query로 감싼다(CI엔 드라이버가 없다)."""
+    try:
+        from neo4j import Query
+    except ImportError:
+        return text
+    return Query(text, timeout=timeout_s)
+
+
+def run_rules(
+    driver, rules: list[Rule], *, sample_limit: int = 20, timeout_s: float = 60.0
+) -> list[RuleResult]:
+    """규칙을 READ 세션으로 실행한다. 한 규칙이 실패해도 나머지는 계속 돈다
+    (실패는 RuleResult.error로 리포트에 남는다 — 조용히 삼키지 않는다)."""
+    for rule in rules:  # 하나라도 쓰기 구문이면 아무것도 실행하기 전에 중단한다
+        assert_read_only(rule.count_query)
+        assert_read_only(rule.sample_query)
+
+    results: list[RuleResult] = []
+    with driver.session(default_access_mode="READ") as session:
+        for rule in rules:
+            params = {**rule.params, "limit": sample_limit}
+            try:
+                row = session.run(_wrap(rule.count_query, timeout_s), params).single()
+                count = int(row["c"]) if row is not None else 0
+                samples: list[dict[str, Any]] = []
+                if count > 0 and sample_limit > 0:
+                    samples = [
+                        rec.data()
+                        for rec in session.run(_wrap(rule.sample_query, timeout_s), params)
+                    ]
+                results.append(RuleResult(rule.id, rule.severity, count, samples))
+            except Exception as exc:  # noqa: BLE001 — 규칙 단위 격리, error 필드로 표면화
+                results.append(
+                    RuleResult(rule.id, rule.severity, 0, [], error=f"{type(exc).__name__}: {exc}")
+                )
+    return results
+
+
+def read_generation(driver) -> str | None:
+    """GraphMeta에 기록된 마지막 쓰기 generation. 같은 세대끼리만 추이를 비교한다."""
+    with driver.session(default_access_mode="READ") as session:
+        row = session.run("MATCH (m:GraphMeta {key: 'generation'}) RETURN m.value AS v").single()
+    return row["v"] if row is not None else None

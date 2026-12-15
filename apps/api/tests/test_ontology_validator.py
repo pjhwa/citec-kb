@@ -192,3 +192,194 @@ def test_write_keyword_list_is_complete():
     assert set(WRITE_KEYWORDS) == {
         "MERGE", "CREATE", "SET", "DELETE", "DETACH", "REMOVE", "DROP", "CALL", "LOAD", "FOREACH",
     }
+
+
+# ---- 러너 (가짜 driver) -------------------------------------------------------
+
+from app.ontology.validator import read_generation, run_rules  # noqa: E402
+
+
+class _Rec:
+    def __init__(self, row):
+        self._row = row
+
+    def __getitem__(self, key):
+        return self._row[key]
+
+    def data(self):
+        return dict(self._row)
+
+
+class _Result:
+    def __init__(self, rows):
+        self._rows = [_Rec(r) for r in rows]
+
+    def single(self):
+        return self._rows[0] if self._rows else None
+
+    def __iter__(self):
+        return iter(self._rows)
+
+
+class _Session:
+    def __init__(self, driver):
+        self._driver = driver
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+    def run(self, query, params=None, **kwargs):
+        text = getattr(query, "text", query)
+        self._driver.queries.append(text)
+        self._driver.params.append(dict(params or {}))
+        return _Result(self._driver.responder(text, params or {}))
+
+
+class _FakeDriver:
+    def __init__(self, responder):
+        self.responder = responder
+        self.queries = []
+        self.params = []
+        self.access_modes = []
+
+    def session(self, **kwargs):
+        self.access_modes.append(kwargs.get("default_access_mode"))
+        return _Session(self)
+
+
+def test_run_rules_fetches_samples_only_when_count_positive(rules):
+    counts = {r.count_query: 0 for r in rules}
+    target = _by_id(rules)["DOMAIN_RANGE:HAS_COMPONENT"]
+    counts[target.count_query] = 3
+    sample_queries = {r.sample_query for r in rules}
+
+    def responder(text, params):
+        if text in counts:
+            return [{"c": counts[text]}]
+        assert text == target.sample_query
+        return [{"src": "a", "dst": "b"}]
+
+    driver = _FakeDriver(responder)
+    results = {r.id: r for r in run_rules(driver, rules, sample_limit=5)}
+
+    assert results["DOMAIN_RANGE:HAS_COMPONENT"].count == 3
+    assert results["DOMAIN_RANGE:HAS_COMPONENT"].samples == [{"src": "a", "dst": "b"}]
+    assert results["DOMAIN_RANGE:HAS_COMPONENT"].severity == target.severity
+    assert results["UNDECLARED_LABEL"].count == 0
+    assert results["UNDECLARED_LABEL"].samples == []
+    assert results["UNDECLARED_LABEL"].error is None
+    # count 쿼리 N개 + 위반 1건의 sample 쿼리 1개, sample은 count 직후에 실행된다
+    assert len(driver.queries) == len(rules) + 1
+    assert driver.queries.count(target.sample_query) == 1
+    assert [q for q in driver.queries if q in sample_queries] == [target.sample_query]
+    assert driver.access_modes == ["READ"]  # 세션 하나, READ 모드
+
+
+def test_run_rules_passes_limit_and_rule_params(rules, schema):
+    seen = {}
+
+    def responder(text, params):
+        seen[text] = params
+        return [{"c": 1}] if "AS c" in text else [{"x": 1}]
+
+    run_rules(_FakeDriver(responder), rules, sample_limit=7)
+    by = _by_id(rules)
+    label = by["UNDECLARED_LABEL"]
+    assert seen[label.count_query]["limit"] == 7
+    assert seen[label.sample_query]["limit"] == 7
+    assert seen[label.sample_query]["declared"] == schema.declared_labels()
+    dr = by["DOMAIN_RANGE:HAS_COMPONENT"]
+    assert seen[dr.sample_query]["from_labels"] == dr.params["from_labels"]
+    assert seen[dr.sample_query]["to_labels"] == dr.params["to_labels"]
+
+
+def test_run_rules_zero_sample_limit_runs_no_sample_query(rules):
+    driver = _FakeDriver(lambda text, params: [{"c": 4}])
+    results = run_rules(driver, rules, sample_limit=0)
+    assert driver.queries == [r.count_query for r in rules]
+    assert all(r.count == 4 and r.samples == [] and r.error is None for r in results)
+
+
+def test_run_rules_isolates_a_failing_rule(rules):
+    bad = _by_id(rules)["GHOST_NODE"]
+
+    def responder(text, params):
+        if text == bad.count_query:
+            raise RuntimeError("boom")
+        return [{"c": 0}]
+
+    driver = _FakeDriver(responder)
+    out = run_rules(driver, rules)
+    results = {r.id: r for r in out}
+    assert [r.id for r in out] == [r.id for r in rules]  # 순서 유지, 하나도 빠지지 않음
+    assert results["GHOST_NODE"].error == "RuntimeError: boom"
+    assert results["GHOST_NODE"].count == 0
+    assert results["GHOST_NODE"].samples == []
+    assert results["UNDECLARED_REL"].error is None
+    assert len(driver.queries) == len(rules)  # 실패 뒤에도 나머지가 모두 실행됐다
+
+
+def test_run_rules_failing_sample_query_is_reported_with_zero_count(rules):
+    target = _by_id(rules)["C-REL-TAG"]
+
+    def responder(text, params):
+        if text == target.sample_query:
+            raise ValueError("bad sample")
+        return [{"c": 2 if text == target.count_query else 0}]
+
+    results = {r.id: r for r in run_rules(_FakeDriver(responder), rules)}
+    assert results["C-REL-TAG"].error == "ValueError: bad sample"
+    assert results["C-REL-TAG"].count == 0
+
+
+def test_run_rules_refuses_a_write_query_before_running_anything(rules):
+    bad = Rule(id="BAD", severity="warn", count_query="MATCH (n) DETACH DELETE n",
+               sample_query="MATCH (n) RETURN n LIMIT $limit")
+    driver = _FakeDriver(lambda text, params: [{"c": 0}])
+    with pytest.raises(ValueError, match="write keyword"):
+        run_rules(driver, [*rules, bad])  # 유효한 규칙이 앞에 있어도 아무것도 실행 안 함
+    assert driver.queries == []
+    assert driver.access_modes == []
+
+    bad_sample = Rule(id="BAD2", severity="warn", count_query="MATCH (n) RETURN count(n) AS c",
+                      sample_query="MATCH (n) SET n.a = 1 RETURN n LIMIT $limit")
+    with pytest.raises(ValueError, match="write keyword"):
+        run_rules(driver, [bad_sample])
+    assert driver.queries == []
+
+
+def test_wrap_falls_back_to_plain_text_without_neo4j_driver(monkeypatch):
+    import sys
+
+    from app.ontology import validator
+
+    monkeypatch.setitem(sys.modules, "neo4j", None)  # import neo4j -> ImportError
+    assert validator._wrap("MATCH (n) RETURN n", 5.0) == "MATCH (n) RETURN n"
+
+
+def test_wrap_adds_server_side_timeout_when_driver_present(monkeypatch):
+    import sys
+    import types
+
+    from app.ontology import validator
+
+    class FakeQuery:
+        def __init__(self, text, timeout=None):
+            self.text, self.timeout = text, timeout
+
+    fake = types.ModuleType("neo4j")
+    fake.Query = FakeQuery
+    monkeypatch.setitem(sys.modules, "neo4j", fake)
+    wrapped = validator._wrap("MATCH (n) RETURN n", 5.0)
+    assert (wrapped.text, wrapped.timeout) == ("MATCH (n) RETURN n", 5.0)
+
+
+def test_read_generation():
+    driver = _FakeDriver(lambda text, params: [{"v": "gen-42"}])
+    assert read_generation(driver) == "gen-42"
+    assert driver.access_modes == ["READ"]
+    assert "GraphMeta" in driver.queries[0] and "'generation'" in driver.queries[0]
+    assert read_generation(_FakeDriver(lambda text, params: [])) is None
