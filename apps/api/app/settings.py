@@ -72,6 +72,9 @@ class Settings(BaseSettings):
     # Wall-clock budget of the LLM stage of one generate run: no new call starts after it (keep well under the proxy timeout).
     ontology_llm_deadline_seconds: int = Field(default=300, ge=10, le=3600, alias="ONTOLOGY_LLM_DEADLINE_SECONDS")
 
+    # Off = `python -m app.ontology_review.cli project` refuses to write to Neo4j (dry-run/verify stay allowed).
+    ontology_project_enabled: bool = Field(default=False, alias="ONTOLOGY_PROJECT_ENABLED")
+
     database_url: str = Field(
         default="postgresql+psycopg://citec:citec@localhost:5433/citec_knowledge",
         alias="DATABASE_URL",

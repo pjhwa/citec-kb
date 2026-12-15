@@ -32,6 +32,7 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | 변수 | 기본 | 의미 |
 |---|---|---|
 | `ONTOLOGY_REVIEW_ENABLED` | `false` | 꺼져 있으면 모든 `/v1/ontology/*`가 404 `{"detail": "ontology review disabled"}` |
+| `ONTOLOGY_PROJECT_ENABLED` | `false` | 꺼져 있으면 `cli project`가 Neo4j에 **쓰지 않고** 종료 코드 4로 거부한다(`--dry-run`과 `verify`는 읽기 전용이라 꺼져 있어도 된다). API 라우트와는 무관 |
 | `ONTOLOGY_ADMIN_OVERRIDE` | `false` | 켜면 담당자 명단에 없는 admin도 모든 분야를 판정할 수 있고 판정에 `acted_as_admin=true`가 기록된다 |
 | `ONTOLOGY_LLM_ENABLED` | `false` | 켜면 `generate`가 LLM 제안기도 실행한다(규칙이 분야를 못 맞춘 컴포넌트만). 이 플래그가 마스터 스위치다: 꺼져 있으면 `--llm`/`?llm=true`로도 켤 수 없다. 켜져 있어도 LLM 백엔드(OpenRouter 키 또는 Fabrix 설정)가 없으면 경고 로그만 남기고 규칙만 실행한다 |
 | `ONTOLOGY_LLM_MAX_CALLS` | `20` | 실행(1회 generate)당 LLM 호출 상한(0 이상). 넘는 배치는 처리하지 않고 보고서에 `truncated=true` |
@@ -78,8 +79,62 @@ nonce와 판정은 **같은 행위자 이름**으로 묶인다(인증 켜짐이�
 4. **확정**: 담당자가 `ontology.html`에서 큐를 보고 판정한다(아래 "화면" 절). API로 직접 할 때는 `GET /proposals?domain=…&sort=mentions` → nonce 발급 → 판정.
 5. 롤백: 플래그를 끄면 API가 멈춘다. 테이블과 이력은 그대로 둔다.
 
-CLI는 `apps/api`에서 실행한다: `python -m app.ontology_review.cli {generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add <domain> <name> [--by NAME] | experts remove <domain> <name> | experts list [<domain>]}`.
-종료 코드 0 성공, 1 `OntologyError`(메시지는 stderr), 2 사용법 오류.
+CLI는 `apps/api`에서 실행한다: `python -m app.ontology_review.cli {generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add <domain> <name> [--by NAME] | experts remove <domain> <name> | experts list [<domain>] | project [--dry-run] [--yes] [--allow-large-removal] | verify [--strict]}`.
+종료 코드 0 성공, 1 오류(`OntologyError`·투영 오류, 메시지는 stderr), 2 사용법 오류 **또는 `project`에 `--yes`가 없음**(계획만 출력, 쓰지 않음), 3 투영 락 사용 중(아무것도 쓰지 않음), 4 투영 비활성(`ONTOLOGY_PROJECT_ENABLED` 꺼짐), 5 제거 가드(아래, 아무것도 쓰지 않음).
+
+## 그래프 투영 (PR 4)
+
+확정된 사실을 Neo4j에 반영하는 **멱등** 작업이다. Postgres의 현재 확정 상태(`status='confirmed'`, 값은 `COALESCE(current_value, value)` — 철회·대체·반려·제안 중은 제외)가 단일 출처이고, 그래프의 `tag='CONFIRMED'` 관계와 비교해 **차이만** 적용한다.
+
+| 투영 대상 | 의미 |
+|---|---|
+| `(:Component)-[:IN_DOMAIN {tag:'CONFIRMED'}]->(:Domain)` | 컴포넌트의 분야(다중 값 가능) |
+| `(:Component)-[:BROADER {tag:'CONFIRMED'}]->(:Component)` | (하위)→(상위). 하위당 하나. 상위가 바뀌면 같은 트랜잭션에서 이전 엣지를 지우고 새 엣지를 만든다 |
+| `(:Domain {key,label,sort_order,active})` | `ontology_domains`에서 MERGE(Postgres 값과 다를 때만 갱신). `Domain.key` 고유 제약(`CREATE CONSTRAINT IF NOT EXISTS`)을 첫 쓰기 실행에서 보장한다 |
+
+생성된 엣지의 속성은 `tag`, `proposal_id`, `projected_at`(ISO)뿐이다. 이미 있는 엣지는 갱신하지 않는다(그래서 같은 사실을 철회 후 다시 확정해 `proposal_id`만 달라져도 엣지는 그대로다).
+
+**안전 규칙**
+- `tag='CONFIRMED'`가 아닌 관계는 읽지도 지우지도 않는다(모든 DELETE는 `WHERE r.tag = 'CONFIRMED'`). 노드는 절대 지우지 않는다. 롤백으로 Domain 노드를 남겨 두어도 무해하다.
+- `Component`는 **MATCH만** 한다. 그래프에 없는 컴포넌트(하위든 상위든)의 사실은 건너뛰고 `skipped_missing_component`(엣지 수)와 `missing_components`(이름 목록)로 보고한다 — 고아 노드를 만들지 않는다. 문서 sync가 해당 Component를 만든 뒤 다시 실행하면 투영된다.
+- 상위(BROADER)에서 사이클(자기 참조 포함)에 속한 하위, 한 하위에 확정 상위가 둘인 경우, `ontology_domains`에 없는 분야 값은 건너뛰고 보고한다(Postgres가 이미 막는 경우이며 방어선이다).
+- 값은 모두 쿼리 파라미터이고 라벨·관계 이름은 코드의 고정 문자열이다(`test_ontology_code_consistency.py`가 투영기의 Cypher에서 쓰인 라벨·관계가 스키마에 선언돼 있는지, f-string 보간이 없는지 검사한다).
+- 쓰기는 Neo4j 트랜잭션 하나다. 중간에 실패하면 전부 롤백된다. 트랜잭션 시간 제한은 60초(`_TIMEOUT_S`)다: 시간이 넘으면 깨끗이 롤백되고 종료 코드 1이다. 엣지가 아주 많은 Domain(수만 건 이상의 `IN_DOMAIN`)을 한 번에 투영·제거하면 이 제한에 걸릴 수 있다 — 현재 규모(수백 컴포넌트)에서는 문제없고, 걸리면 롤백 후 오류 메시지가 나오므로 부분 적용은 없다.
+- **제거 가드**: 그래프에 `CONFIRMED` 엣지가 있는데 (a) 확정 집합이 비어 있거나 (b) 제거 건수가 `REMOVAL_FLOOR`(10)를 넘고 동시에 기존 엣지의 `REMOVAL_FRACTION`(50%)보다 많으면, `project`는 쓰기 전에 `제거 N건 / 기존 M건 — Postgres 읽기가 비었거나 잘못된 DB일 수 있습니다…`로 중단하고 종료 코드 5를 낸다(`--allow-large-removal`로만 통과). 제거 수가 정확히 10이거나 정확히 50%면 막지 않는다. 가드는 제거에만 적용되고 추가는 막지 않는다. 합법적으로 **마지막 확정 사실을 철회**한 경우에도 `--allow-large-removal`이 필요하다. `--dry-run`은 중단하지 않고 같은 경고와 "실행하면 exit 5"를 출력한다.
+- 이름 매칭은 **정확한 문자열 일치**다(대소문자·유니코드 정규화(NFC) 차이도 다른 이름). Postgres의 subject가 `Component.canonical_name`과 대소문자나 NFC만 달라도 `skipped_missing_component`로 건너뛰고 엣지·노드를 만들지 않는다. 문서 sync가 쓰는 정규 이름과 `lexicon_terms.canonical`이 같은 문자열이어야 한다.
+- 쓰기 실행은 `sync_cli`와 **같은 Postgres advisory lock**(`_ADVISORY_LOCK_KEY`)을 non-blocking으로 잡는다. 이미 잡혀 있으면(그래프 sync 진행 중 등) 아무것도 쓰지 않고 종료 코드 3으로 끝난다 — 나중에 다시 실행한다. 락은 항상 해제한다.
+- 두 관계는 어떤 sync 경로도 소유하지 않아(`_replace_owned_edges_tx`는 Document/FailureBucket만 지움) sync가 지우지 않는다. 전체 재백필로 그래프가 비워지면 `project`를 다시 실행하면 복구된다.
+
+**실행** (api 컨테이너 안, `app.ontology_review`가 마운트된 `apps/api/app`에 있으므로 코드 배포 후 바로 쓸 수 있다)
+
+```bash
+cd ~/citec-kb
+docker compose exec -T api python -m app.ontology_review.cli project --dry-run   # 읽기 전용, 플래그 불필요
+docker compose exec -T api python -m app.ontology_review.cli verify              # 읽기 전용, 플래그 불필요
+# ONTOLOGY_PROJECT_ENABLED=true 로 api 컨테이너를 재생성한 뒤에만:
+docker compose exec -T api python -m app.ontology_review.cli project              # 대상·계획을 출력하고 exit 2 (쓰지 않음)
+docker compose exec -T api python -m app.ontology_review.cli project --yes        # 실제 쓰기
+docker compose exec -T api python -m app.ontology_review.cli project --yes --allow-large-removal   # 대량 제거 의도 시
+```
+
+Neo4j 접속은 `NEO4J_URI`/`NEO4J_USERNAME`/`NEO4J_PASSWORD`(컨테이너에 이미 있음)를 쓴다. **경고: `app.settings`의 `NEO4J_URI` 기본값은 `bolt://localhost:8579`(개발 Neo4j)다.** 호스트에서 직접 돌리면 환경변수 없이도 개발 그래프에 쓸 수 있다. 그래서 모든 `project`/`verify` 실행은 맨 위에 대상을 `neo4j: host:port`, `postgres: host:port/dbname`으로 출력한다(자격 증명·쿼리 문자열은 절대 출력하지 않음, 포트가 없으면 Neo4j 7687·Postgres 5432). **쓰기는 `--yes`가 있어야만** 하고, 없으면 대상과 계획(`plan: added=… removed=… …`)만 출력하고 종료 코드 2로 끝난다 — 대상이 의도한 곳인지 확인한 뒤 `--yes`를 붙인다.
+
+**환경변수 반영**: `docker-compose.yml`의 `api`는 `env_file: .env`와 `environment:`로 환경을 받는다. 컨테이너의 환경은 **생성 시점**에 고정되므로 `.env`에서 `ONTOLOGY_PROJECT_ENABLED`를 바꾼 뒤 `docker compose restart api`만 하면 새 값이 반영되지 않는다. `docker compose up -d api`로 컨테이너를 재생성해야 하고(`docker compose exec`는 그 컨테이너의 환경을 쓴다), 적용되었는지 `docker compose exec -T api printenv ONTOLOGY_PROJECT_ENABLED`로 확인한다.
+출력 예: `added=4 removed=1 unchanged=10 domains_merged=0 skipped_missing_component=2 skipped_unknown_domain=0 skipped_cycle=0 skipped_conflict=0` 뒤에 건너뛴 이름이 `  missing_component<TAB>이름` 줄로 이어진다. 두 번째 실행은 `added=0 removed=0`이어야 한다.
+
+**`verify`** — Postgres 확정 집합과 그래프의 `CONFIRMED` 관계를 비교한다(읽기 전용 세션, 쓰기 없음). `missing_in_graph`(확정인데 그래프에 없음), `extra_in_graph`(그래프에 있는데 확정이 아님·중복 복사본), `unprojectable`(확정이지만 Component 노드가 없어 투영할 수 없음 — 보고만 하고 `ok`에는 영향이 없다), `unprojectable_invalid`(확정이지만 무효라 건너뛴 행: `cycle`/`conflict`/`unknown_domain`, 건수는 전체, 목록은 최대 20건이며 사유 포함)을 출력한다. 불일치가 있어도 종료 코드는 0이고 `--strict`를 주면 `ok`가 거짓이거나 `unprojectable_invalid`가 0보다 클 때 1이다.
+
+**롤백** — 플래그를 끄면 더 이상 쓰지 않는다. 이미 투영된 엣지를 지우려면 먼저 건수를 확인한다.
+
+```cypher
+MATCH ()-[r:IN_DOMAIN|BROADER {tag:'CONFIRMED'}]->() RETURN type(r), count(r);
+// 확인 후
+MATCH ()-[r:IN_DOMAIN|BROADER {tag:'CONFIRMED'}]->() DELETE r;
+```
+
+Domain 노드는 남겨도 된다. 이후 `project`를 다시 실행하면 확정 상태대로 복구된다.
+
+**실패 양상**: 종료 코드 5(제거 가드 — Postgres 연결 DB가 맞는지 대상 출력을 확인하고, 의도한 제거면 `--allow-large-removal`), 4(플래그 꺼짐 — 의도된 거부), 3(락 사용 중 — 다음 주기에 재실행), 2(`--yes` 없음 — 계획만 출력), 1(Neo4j/Postgres 연결 오류, `neo4j` 패키지 없음 등 — 메시지는 stderr, 아무것도 부분 적용되지 않음). `skipped_missing_component`가 계속 크면 해당 컴포넌트가 아직 문서 sync로 그래프에 생성되지 않았다는 뜻이다.
 
 ## 화면
 
@@ -141,5 +196,6 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 
 ## 이후 PR이 추가할 것
 
-- PR 4: Neo4j 투영기(`ONTOLOGY_PROJECT_ENABLED`, `project`/`verify`), 스키마 v2, 감사 규칙 `BROADER_CYCLE`.
+(PR 3 — LLM 제안기 — 와 PR 4 — Neo4j 투영기 — 는 각각 위 절에 있다.)
+
 - 마지막: 운영 반영 절차(배포·플래그 순서·롤백) 최종본.
