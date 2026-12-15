@@ -76,8 +76,11 @@ relations:
   SIMILAR_TO:      { from: [FailureBucket], to: [FailureBucket] }
 
 constraints:
+  # info: 자리표시 Document는 정상적인 일시 상태다(Neo4jClient._merge_edges가 엣지 대상으로
+  # MERGE (t:Document {id})를 만들고, 실제 문서가 sync되면 채워진다). 고립된 유령은
+  # GHOST_NODE가 이미 따로 잡으므로 여기서는 이중 집계를 피해 info로 둔다.
   - { id: C-DOC-SOURCE-TYPE, kind: required_property, class: Document,
-      property: source_type, severity: warn }
+      property: source_type, severity: info }
   - { id: C-FB-NAME, kind: required_property, class: FailureBucket,
       property: bucket_name, severity: warn }
   # 모든 관계는 tag(EXTRACTED|INFERRED)를 가져야 한다.

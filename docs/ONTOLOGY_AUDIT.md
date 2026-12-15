@@ -43,6 +43,7 @@ GRAPH_NEO4J_TEST_URI=bolt://... GRAPH_NEO4J_TEST_PASSWORD=... \
 | `GHOST_NODE` | `source_type` NULL, 단일 `Document` 라벨, 관계 0개 (`ghost_node_audit.py`와 같은 조건 — DB 테스트가 두 정의가 갈라지지 않는지 확인) | warn |
 
 한 노드가 여러 규칙에 걸릴 수 있다. 예를 들어 유령 노드는 `GHOST_NODE`이면서 `C-DOC-SOURCE-TYPE`에도 잡힌다.
+`C-DOC-SOURCE-TYPE`은 `info`다: 자리표시 Document(엣지 대상으로 먼저 만들어지고 실제 문서가 sync되면 채워진다)는 정상적인 일시 상태이고, 고립된 유령은 `GHOST_NODE`가 따로 잡는다.
 리포트 `summary`의 합계는 규칙별 건수의 단순 합이라 노드 수와 같지 않다.
 
 ## 스키마를 바꾸는 법
@@ -65,7 +66,7 @@ Neo4j 고유 키 제약(`_CONSTRAINTS`)이 스키마의 키와 같은지 확인�
 
 ```bash
 cd apps/api
-../../.venv/bin/python -m pytest tests -k ontology -q     # DB 없이 도는 단위 테스트
+../../.venv/bin/python -m pytest tests -k ontology -q     # 단위 테스트 + DB 테스트 파일(환경변수가 없으면 DB 테스트는 전부 skip)
 ```
 
 실제 Neo4j 대상 테스트(`test_ontology_audit_db.py`)는 환경변수가 없으면 전부 skip된다.

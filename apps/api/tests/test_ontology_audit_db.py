@@ -216,3 +216,88 @@ def test_audit_run_leaves_the_graph_unchanged(driver):
     results = run_rules(driver, build_rules(schema), sample_limit=5)
     assert all(r.error is None for r in results), [r.error for r in results if r.error]
     assert _graph_totals(driver) == before
+
+
+def _delta(driver, schema, rule_id, cypher, expected, **params):
+    """cypher로 만든 노드가 rule_id 건수를 정확히 expected만큼 늘리고, 정리 후 원복되는지 본다."""
+    before = _count(driver, schema, rule_id)
+    with _created(driver, cypher, **params):
+        assert _count(driver, schema, rule_id) == before + expected
+    assert _count(driver, schema, rule_id) == before
+
+
+def test_domain_range_half_valid_edges_are_violations(driver):
+    """from만 맞거나 to만 맞는 간선도 위반이다(AND를 OR로, to 검사를 빼면 잡힌다)."""
+    schema = load_schema(_SCHEMA_PATH)
+    _delta(
+        driver, schema, "DOMAIN_RANGE:HAS_COMPONENT",
+        "CREATE (:Document {id: $a, source_type: 'x', _ontology_test: $tag})"
+        "-[:HAS_COMPONENT {tag: 'EXTRACTED'}]->"
+        "(:Document {id: $b, source_type: 'x', _ontology_test: $tag}), "
+        "(:Component {canonical_name: $c, _ontology_test: $tag})"
+        "-[:HAS_COMPONENT {tag: 'EXTRACTED'}]->"
+        "(:Component {canonical_name: $d, _ontology_test: $tag})",
+        2, a=uuid.uuid4().hex, b=uuid.uuid4().hex, c=uuid.uuid4().hex, d=uuid.uuid4().hex,
+    )
+
+
+def test_undeclared_label_multilabel_node_is_detected(driver):
+    """선언된 라벨과 미선언 라벨을 함께 가진 노드도 위반이다(any를 all로 바꾸면 놓친다)."""
+    schema = load_schema(_SCHEMA_PATH)
+    _delta(
+        driver, schema, "UNDECLARED_LABEL",
+        "CREATE (:Document:OntologyTestWeird {id: $a, source_type: 'x', _ontology_test: $tag})",
+        1, a=uuid.uuid4().hex,
+    )
+
+
+def test_rel_tag_constraint_flags_missing_and_unknown_tags(driver):
+    schema = load_schema(_SCHEMA_PATH)
+    _delta(
+        driver, schema, "C-REL-TAG",
+        "CREATE (a:Component {canonical_name: $a, _ontology_test: $tag}), "
+        "(b:Component {canonical_name: $b, _ontology_test: $tag}), "
+        "(a)-[:SIMILAR_TO]->(b), (a)-[:SIMILAR_TO {tag: 'BOGUS'}]->(b), "
+        "(a)-[:SIMILAR_TO {tag: 'INFERRED'}]->(b), (a)-[:SIMILAR_TO {tag: 'EXTRACTED'}]->(b)",
+        2, a=uuid.uuid4().hex, b=uuid.uuid4().hex,
+    )
+
+
+def test_required_property_constraints_are_asymmetric(driver):
+    """속성이 없는 노드만 세고 있는 노드는 세지 않는다(IS NULL 방향 반전을 잡는다)."""
+    schema = load_schema(_SCHEMA_PATH)
+    _delta(
+        driver, schema, "C-DOC-SOURCE-TYPE",
+        "CREATE (:Document {id: $a, _ontology_test: $tag}), "
+        "(:Document {id: $b, source_type: 'x', _ontology_test: $tag}), "
+        "(:Document {id: $b2, source_type: 'x', _ontology_test: $tag})",
+        1, a=uuid.uuid4().hex, b=uuid.uuid4().hex, b2=uuid.uuid4().hex,
+    )
+    _delta(
+        driver, schema, "C-FB-NAME",
+        "CREATE (:FailureBucket {id: $a, _ontology_test: $tag}), "
+        "(:FailureBucket {id: $b, bucket_name: 'n', _ontology_test: $tag})",
+        1, a=uuid.uuid4().hex, b=uuid.uuid4().hex,
+    )
+
+
+def test_ghost_rule_ignores_multilabel_and_incoming_only_nodes(driver):
+    """다중 라벨 노드와 들어오는 간선만 있는 Document는 유령이 아니다(스크립트와도 일치)."""
+    schema = load_schema(_SCHEMA_PATH)
+    ghost_mod = _load_ghost_audit_module()
+
+    def parity() -> tuple[int, int]:
+        return _count(driver, schema, "GHOST_NODE"), ghost_mod._audit(driver)["would_delete_count"]
+
+    before = parity()
+    assert before[0] == before[1]
+    with _created(
+        driver,
+        "CREATE (:Document:OntologyTestWeird {id: $a, _ontology_test: $tag}), "
+        "(:Document {id: $b, source_type: 'x', _ontology_test: $tag})"
+        "-[:REFERENCES {tag: 'EXTRACTED'}]->"
+        "(:Document {id: $c, _ontology_test: $tag})",
+        a=uuid.uuid4().hex, b=uuid.uuid4().hex, c=uuid.uuid4().hex,
+    ):
+        assert parity() == before
+    assert parity() == before

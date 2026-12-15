@@ -101,7 +101,7 @@ def test_key_rules_use_class_label_and_key(rules):
 
 def test_constraint_rules_follow_schema_severity_and_params(rules):
     by = _by_id(rules)
-    assert by["C-DOC-SOURCE-TYPE"].severity == "warn"
+    assert by["C-DOC-SOURCE-TYPE"].severity == "info"
     assert "n.source_type IS NULL" in by["C-DOC-SOURCE-TYPE"].count_query
     assert by["C-REL-TAG"].params == {"values": ["EXTRACTED", "INFERRED"]}
     assert "r.tag IS NULL OR NOT r.tag IN $values" in by["C-REL-TAG"].count_query
