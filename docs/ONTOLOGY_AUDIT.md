@@ -1,0 +1,87 @@
+# 온톨로지 일관성 감사
+
+지식 그래프(Neo4j)의 클래스·관계·제약은 `ontology/schema.yaml`이 단일 출처다.
+`scripts/verify/ontology_audit.py`가 이 선언과 실제 그래프를 비교해 위반을 리포트한다.
+**읽기 전용이며 sync를 막지 않는다.**
+
+설계: `docs/superpowers/specs/2026-12-15-ontology-schema-consistency-design.md`
+구현 계획: `docs/superpowers/plans/2026-12-15-ontology-schema-consistency.md`
+
+## 실행
+
+```bash
+GRAPH_NEO4J_TEST_URI=bolt://... GRAPH_NEO4J_TEST_PASSWORD=... \
+  python scripts/verify/ontology_audit.py
+# → artifacts/ontology_audit_<ts>.json 과 같은 이름의 .md
+```
+
+`neo4j` 드라이버가 필요하다(`requirements.txt`, CI용 `requirements-ci.txt`에는 없다).
+`NEO4J_URI` / `NEO4J_USERNAME` / `NEO4J_PASSWORD`도 인식하며, 둘 다 있으면
+`GRAPH_NEO4J_TEST_*`가 우선한다(운영/dev URI가 스크래치 설정을 덮어쓰지 않게 하려는 것).
+
+| 옵션 | 설명 |
+|---|---|
+| `--schema <path>` | 기본 `ontology/schema.yaml` |
+| `--out <path>` | JSON 리포트 경로. **기본값은 현재 디렉터리 기준** `artifacts/ontology_audit_<ts>.json` (`apps/api`에서 실행하면 `apps/api/artifacts/...`). `.md` 확장자는 거부한다 — 같은 이름의 마크다운 리포트가 함께 생성되기 때문이다 |
+| `--sample-limit N` | 규칙당 샘플 상한 (기본 20) |
+| `--timeout S` | 쿼리당 서버측 타임아웃(초, 기본 60) |
+
+**종료 코드:** 위반이 있어도 0이다. 1은 스키마 오류, 연결 설정/연결 실패, 모든 규칙 실행 실패일 때만이다
+(마지막 경우에도 리포트는 남긴다). 규칙 일부만 실패하면(예: 타임아웃) 0이고, 실패한 규칙은 리포트의 `error` 필드와 `errored_rules`에 기록된다.
+
+리포트(`artifacts/ontology_audit_*`)는 `.gitignore`에 들어 있다. 샘플에 문서 id 등이 들어갈 수 있으니 공유 전에 확인한다.
+
+## 규칙
+
+| id | 의미 | severity |
+|---|---|---|
+| `UNDECLARED_LABEL` / `UNDECLARED_REL` | 스키마에 없는 노드 라벨 / 관계 타입 | error |
+| `DOMAIN_RANGE:<REL>` | 관계의 시작/끝 라벨이 선언과 다름 | warn |
+| `MISSING_KEY:<Class>` | 클래스의 키 속성이 없는 노드 | warn |
+| `DUPLICATE_KEY:<Class>` | 키 값이 중복. 건수는 **중복된 키 값의 개수**이지 잉여 노드 수가 아니다 | error |
+| `C-*` | `schema.yaml`의 `constraints` | 선언된 severity |
+| `GHOST_NODE` | `source_type` NULL, 단일 `Document` 라벨, 관계 0개 (`ghost_node_audit.py`와 같은 조건 — DB 테스트가 두 정의가 갈라지지 않는지 확인) | warn |
+
+한 노드가 여러 규칙에 걸릴 수 있다. 예를 들어 유령 노드는 `GHOST_NODE`이면서 `C-DOC-SOURCE-TYPE`에도 잡힌다.
+리포트 `summary`의 합계는 규칙별 건수의 단순 합이라 노드 수와 같지 않다.
+
+## 스키마를 바꾸는 법
+
+코드에 새 관계/라벨을 추가했다면 `ontology/schema.yaml`에도 넣는다. 안 넣으면
+`apps/api/tests/test_ontology_code_consistency.py`가 CI에서 실패한다. 이 테스트는
+`app/graph/*.py`의 `Edge(...)` 호출을 `ast`로 읽어 (출발 라벨, 관계, 도착 라벨)이 선언과 맞는지,
+Neo4j 고유 키 제약(`_CONSTRAINTS`)이 스키마의 키와 같은지 확인한다.
+
+- 출발 라벨은 방출 파일로 정한다: `extract.py` → `Document`, `failure_bucket.py` → `FailureBucket`.
+  새 파일에서 `Edge(...)`를 방출하면 테스트가 실패하므로 `_EMITTER_SOURCE_LABEL`에 등록한다.
+- `PARENT_OF`는 **부모→자식**으로 저장된다(코드의 `_FLIPPED_REL_TYPES`). `from`이 부모 쪽이다.
+- 클래스/관계/속성 이름은 `[A-Za-z_][A-Za-z0-9_]*`만 허용하고, Cypher 쓰기 키워드
+  (`MERGE`, `CREATE`, `SET`, `DELETE`, `DETACH`, `REMOVE`, `DROP`, `CALL`, `LOAD`, `FOREACH`)는 거부한다.
+  이 이름들은 Cypher에 직접 들어가므로 로더가 엄격히 검증한다.
+- 제약 종류: `required_property`, `required_relation`(`direction: out|in`), `rel_property_in`.
+- YAML의 중복 키는 거부된다(같은 클래스를 두 번 선언하면 오류).
+
+## 테스트
+
+```bash
+cd apps/api
+../../.venv/bin/python -m pytest tests -k ontology -q     # DB 없이 도는 단위 테스트
+```
+
+실제 Neo4j 대상 테스트(`test_ontology_audit_db.py`)는 환경변수가 없으면 전부 skip된다.
+**스크래치 Neo4j에서만** 실행한다. 테스트가 태그(`_ontology_test`)를 단 노드를 만들고 지우며,
+기존 데이터는 건드리지 않는다(실행 전후 노드/관계 수가 같아야 한다).
+
+```bash
+GRAPH_NEO4J_TEST_URI=bolt://localhost:17687 GRAPH_NEO4J_TEST_PASSWORD=... \
+  ../../.venv/bin/python -m pytest tests/test_ontology_audit_db.py -v
+```
+
+고유 제약이 걸린 DB에서는 `Component` 중복을 만들 수 없어 `test_duplicate_key_is_detected`가 skip되고,
+같은 규칙은 제약 없는 임시 라벨로 만든 별도 테스트가 검증한다.
+
+## 이 감사가 하지 않는 것
+
+- 위반 데이터를 고치거나 삭제하지 않는다(유령 노드 삭제는 `ghost_node_audit.py --execute`).
+- sync를 막지 않는다. 규칙별 `severity`는 나중에 enforce로 전환할 때를 위한 자리다.
+- RCA 관계(`CAUSES` 등), SKOS 위계, 설명 가능성(근거 경로) 규칙은 범위 밖이다(별도 sub-project).
