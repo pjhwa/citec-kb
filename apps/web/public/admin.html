@@ -156,7 +156,7 @@
   .tabs .cnt { background:var(--primary-soft); color:var(--primary); border-radius:999px; padding:0 7px; font-size:11px; font-weight:700; }
   .tabs .tdot { width:7px; height:7px; border-radius:50%; background:transparent; }
   .tabs .tdot.s-bad { background:var(--bad); } .tabs .tdot.s-warn { background:var(--dot-warn); } .tabs .tdot.s-ok { background:var(--ok); }
-  .tab-panel[hidden] { display:none; }
+  .tab-panel[hidden], #ontoBody[hidden], #ontoOff[hidden] { display:none; }
   .seg { display:inline-flex; border:1px solid var(--border-strong); border-radius:var(--radius-sm); overflow:hidden; }
   .seg button { border-radius:0; border:0; background:var(--card); color:var(--muted); padding:6px 12px; }
   .seg button + button { border-left:1px solid var(--border-strong); }
@@ -440,6 +440,7 @@
         <button type="button" role="tab" data-tab="k-synmine" aria-selected="false">동의어 마이닝 <span class="tdot" id="tdMine"></span></button>
         <button type="button" role="tab" data-tab="k-reg" aria-selected="false">시스템 등록자</button>
         <button type="button" role="tab" data-tab="k-scan" aria-selected="false">확정 주제 스캔</button>
+        <button type="button" role="tab" data-tab="k-onto" aria-selected="false">온톨로지 확정 <span class="cnt" id="cntOnto" hidden>0</span></button>
       </div>
       <div class="tab-panel" id="k-bucket" role="tabpanel">
         <div class="card" id="fbCard">
@@ -562,6 +563,48 @@
     </div>
     <div id="scOut" class="stack" style="gap:10px;margin-top:14px"></div>
   </div></div>
+      <div class="tab-panel" id="k-onto" role="tabpanel" hidden>
+        <div class="card" id="ontoOff" hidden>
+          <strong>온톨로지 확정 기능이 꺼져 있습니다</strong>
+          <p class="meta" style="margin:6px 0 0">서버 환경변수 <code>ONTOLOGY_REVIEW_ENABLED=true</code> 로 켜고 api를 재시작하면 이 탭이 동작합니다(<code>/v1/ontology/*</code> 가 404 "ontology review disabled" 를 돌려주는 상태).</p>
+        </div>
+        <div class="stack" id="ontoBody">
+          <div class="card" id="ontoStatCard">
+            <div class="job-top"><strong>분야별 현황</strong><span id="ontoWarn" class="badge na">…</span>
+              <a class="link" href="/ontology.html" target="_blank" rel="noopener" style="margin-left:auto">전문가 검수 화면(ontology.html) ↗</a></div>
+            <p class="meta" style="margin:2px 0 8px">분야 담당 전문가가 제안을 확정합니다. 담당자가 없는 분야(빨간 표시)의 제안은 아무도 판정할 수 없습니다.</p>
+            <table class="tbl">
+              <thead><tr><th>분야</th><th>담당자 수</th><th>proposed</th><th>confirmed</th><th>rejected</th><th>revoked</th><th>superseded</th></tr></thead>
+              <tbody id="ontoStatBody"><tr><td colspan="7" class="meta">로딩 중…</td></tr></tbody>
+            </table>
+          </div>
+          <div class="card" id="ontoExpCard">
+            <div class="job-top"><strong>담당자 명단</strong>
+              <label class="toggle" style="margin-left:auto"><input type="checkbox" id="ontoInactive"/> 비활성 포함</label></div>
+            <p class="meta" style="margin:2px 0 8px">이름은 확정 화면에 입력하는 이름(인증을 켜면 토큰의 name)과 같아야 합니다(대소문자·공백 무시). 비활성화해도 이력은 남습니다.</p>
+            <table class="tbl">
+              <thead><tr><th>분야</th><th>이름</th><th>상태</th><th>등록</th><th></th></tr></thead>
+              <tbody id="ontoExpBody"><tr><td colspan="5" class="meta">로딩 중…</td></tr></tbody>
+            </table>
+            <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:8px;align-items:center">
+              <select id="ontoExpDomain" aria-label="분야"></select>
+              <input type="text" id="ontoExpName" maxlength="128" placeholder="담당자 이름" aria-label="담당자 이름" style="flex:1;min-width:180px"/>
+              <button type="button" id="ontoExpAdd">추가</button>
+              <span id="ontoExpMsg" class="meta" role="status"></span>
+            </div>
+          </div>
+          <div class="card" id="ontoGenCard">
+            <div class="job-top"><strong>제안 생성</strong></div>
+            <p class="meta" style="margin:2px 0 8px">규칙 제안기가 <code>lexicon_terms</code> 의 컴포넌트에서 분야 소속·상위 컴포넌트 제안을 만듭니다. 다시 실행해도 중복은 건너뛰고, 반려된 동일 근거는 재제안하지 않습니다. 먼저 미리보기로 건수를 확인하세요.</p>
+            <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+              <button type="button" class="ghost" id="ontoDry">미리보기(dry-run)</button>
+              <button type="button" id="ontoGen">생성</button>
+              <span id="ontoGenMsg" class="meta" role="status"></span>
+            </div>
+            <div id="ontoGenOut" style="margin-top:12px"></div>
+          </div>
+        </div>
+      </div>
     </section>
 
     <section class="sec" id="usage" aria-labelledby="h-usage">
@@ -1567,7 +1610,7 @@ $("tokCard").addEventListener("click", async (ev) => {
 });
 refreshTokens();
 
-$("btnRefresh").onclick = () => { refresh(); refreshSynonyms(); refreshRegistrants(); refreshScanCfg(); refreshCron(); refreshTokens(); refreshBuckets(); refreshMining(); refreshSynCounts(); refreshBackups(); if (!$("u-api").hidden) refreshApiUsage(); };
+$("btnRefresh").onclick = () => { refresh(); refreshSynonyms(); refreshRegistrants(); refreshScanCfg(); refreshCron(); refreshTokens(); refreshBuckets(); refreshMining(); refreshSynCounts(); refreshOntology(); refreshBackups(); if (!$("u-api").hidden) refreshApiUsage(); };
 
 let _timer = null;
 function scheduleAuto() {
@@ -2289,12 +2332,139 @@ function renderAttention(items) {
     : '<span class="attn-t">확인할 일 없음</span>';
 }
 
+
+/* ---------------------------------- ontology review (온톨로지 확정) ---------------------------------- */
+const ONT_API = "/v1/ontology";
+function ontoDetail(b, st) {
+  const d = b && b.detail;
+  if (typeof d === "string" && d) return d;
+  if (Array.isArray(d) && d.length) return d.map((x) => (x && x.msg) ? ((x.loc || []).filter((p) => p !== "body" && p !== "query").join(".") + ": " + x.msg) : JSON.stringify(x)).join("; ");
+  return "HTTP " + st;
+}
+async function ontoCall(path, opts) {
+  const r = await CitecAuth.apiFetch(ONT_API + path, opts);
+  let body = null;
+  try { body = JSON.parse(await r.text()); } catch (e) { body = null; }
+  return { status: r.status, ok: r.ok, body, detail: ontoDetail(body, r.status) };
+}
+const ontoOff = (res) => res.status === 404 && res.detail === "ontology review disabled";
+const ontoDenied = (res) => res.status === 401 || res.status === 403;
+const ONTO_ST = ["proposed", "confirmed", "rejected", "revoked", "superseded"];
+let ontoMetrics = null;
+
+function ontoShowOff(off) { $("ontoOff").hidden = !off; $("ontoBody").hidden = off; if (off) $("cntOnto").hidden = true; }
+
+function renderOntoMetrics() {
+  const m = ontoMetrics;
+  if (!m) return;
+  const none = m.domains_without_experts || [];
+  badge($("ontoWarn"), none.length ? false : true, none.length ? "담당자 없는 분야 " + none.length + "곳: " + none.join(", ") : "모든 분야에 담당자 있음");
+  $("ontoStatBody").innerHTML = m.domains.map((d) => {
+    const bad = d.active && d.experts === 0;
+    return '<tr><td>' + esc(d.label || d.key) + (bad ? ' <span class="badge bad">담당자 없음</span>' : "") + '</td>' +
+      '<td' + (bad ? ' style="color:var(--bad);font-weight:700"' : "") + '>' + esc(d.experts) + '</td>' +
+      ONTO_ST.map((s) => '<td>' + esc((d.counts || {})[s] || 0) + '</td>').join("") + '</tr>';
+  }).join("") || '<tr><td colspan="7" class="meta">분야 없음</td></tr>';
+  const n = (m.totals || {}).proposed || 0;
+  $("cntOnto").textContent = n;
+  $("cntOnto").hidden = !n;
+  const sel = $("ontoExpDomain"), keep = sel.value;
+  sel.innerHTML = m.domains.filter((d) => d.active).map((d) => '<option value="' + esc(d.key) + '">' + esc(d.label || d.key) + '</option>').join("");
+  if (keep) sel.value = keep;
+}
+
+async function refreshOntoExperts() {
+  const q = $("ontoInactive").checked ? "?include_inactive=true" : "";
+  const res = await ontoCall("/experts" + q);
+  if (ontoOff(res)) { ontoShowOff(true); return; }
+  if (ontoDenied(res)) { $("ontoExpBody").innerHTML = '<tr><td colspan="5" class="meta">관리자 권한 필요</td></tr>'; return; }
+  if (!res.ok) { $("ontoExpBody").innerHTML = '<tr><td colspan="5" class="meta">' + esc(res.detail) + '</td></tr>'; return; }
+  const rows = res.body || [];
+  $("ontoExpBody").innerHTML = rows.length ? rows.map((e) =>
+    '<tr><td>' + esc(e.domain_key) + '</td><td>' + esc(e.principal_name) + '</td><td>' +
+    (e.active ? '<span class="badge ok">활성</span>' : '<span class="badge na">비활성</span>') + '</td>' +
+    '<td class="meta">' + esc(e.added_by || "") + " · " + esc(fmtTs(e.added_at)) + '</td><td>' +
+    (e.active ? '<button type="button" class="ghost danger sm ontoDel" data-domain="' + esc(e.domain_key) + '" data-name="' + esc(e.principal_name) + '">비활성화</button>' : "") +
+    '</td></tr>').join("") : '<tr><td colspan="5" class="meta">등록된 담당자 없음</td></tr>';
+}
+
+async function refreshOntology() {
+  try {
+    const m = await ontoCall("/metrics");
+    if (ontoOff(m)) { ontoShowOff(true); return; }
+    ontoShowOff(false);
+    if (!m.ok) { $("ontoStatBody").innerHTML = '<tr><td colspan="7" class="meta">' + esc(m.detail) + '</td></tr>'; return; }
+    ontoMetrics = m.body;
+    renderOntoMetrics();
+    await refreshOntoExperts();
+  } catch (e) { $("ontoStatBody").innerHTML = '<tr><td colspan="7" class="meta">' + esc(String(e)) + '</td></tr>'; }
+}
+
+$("ontoInactive").onchange = () => refreshOntoExperts().catch(() => {});
+$("ontoExpAdd").onclick = async () => {
+  const name = $("ontoExpName").value.trim(), domain = $("ontoExpDomain").value;
+  if (!name || !domain) { $("ontoExpMsg").textContent = "분야와 이름을 입력하세요."; return; }
+  $("ontoExpMsg").textContent = "등록 중…";
+  const res = await ontoCall("/experts", { method: "POST", body: { domain_key: domain, principal_name: name } });
+  if (ontoOff(res)) { ontoShowOff(true); return; }
+  if (ontoDenied(res)) { $("ontoExpMsg").textContent = "관리자 권한 필요"; return; }
+  if (!res.ok) { $("ontoExpMsg").textContent = res.detail; return; }
+  $("ontoExpMsg").textContent = domain + " · " + name + " 등록됨";
+  $("ontoExpName").value = "";
+  refreshOntology();
+};
+$("ontoExpName").addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.isComposing && e.keyCode !== 229) $("ontoExpAdd").click(); });
+// 비활성화는 두 번 눌러야 실행된다(confirm() 대신 인라인 확인).
+$("ontoExpCard").addEventListener("click", async (ev) => {
+  const b = ev.target.closest(".ontoDel");
+  if (!b) return;
+  if (!b.dataset.arm) {
+    b.dataset.arm = "1";
+    b.textContent = "정말 비활성화?";
+    setTimeout(() => { if (b.isConnected) { delete b.dataset.arm; b.textContent = "비활성화"; } }, 4000);
+    return;
+  }
+  b.disabled = true;
+  const q = "?domain_key=" + encodeURIComponent(b.dataset.domain) + "&principal_name=" + encodeURIComponent(b.dataset.name);
+  const res = await ontoCall("/experts" + q, { method: "DELETE" });
+  if (ontoOff(res)) { ontoShowOff(true); return; }
+  $("ontoExpMsg").textContent = res.ok ? b.dataset.name + " 비활성화됨" : (ontoDenied(res) ? "관리자 권한 필요" : res.detail);
+  refreshOntology();
+});
+
+async function ontoGenerate(dry) {
+  const btns = [$("ontoDry"), $("ontoGen")];
+  btns.forEach((b) => { b.disabled = true; });
+  $("ontoGenMsg").textContent = dry ? "미리보기 계산 중…" : "생성 중…";
+  try {
+    const res = await ontoCall("/generate?dry_run=" + (dry ? "true" : "false"), { method: "POST" });
+    if (ontoOff(res)) { ontoShowOff(true); return; }
+    if (ontoDenied(res)) { $("ontoGenMsg").textContent = "관리자 권한 필요"; return; }
+    if (!res.ok) { $("ontoGenMsg").textContent = res.detail; return; }
+    const r = res.body, per = Object.entries(r.per_domain || {});
+    $("ontoGenMsg").textContent = "";
+    $("ontoGenOut").innerHTML =
+      '<div><span class="badge ' + (r.dry_run ? "na" : "ok") + '">' + (r.dry_run ? "미리보기 — 저장 안 됨" : "생성 완료") + '</span></div>' +
+      '<div class="stack" style="gap:4px;margin:8px 0;font-size:13px">' +
+      '<div>새 제안 <b>' + esc(r.created) + '</b>건</div>' +
+      '<div class="meta">건너뜀 — 이미 열린 제안 ' + esc(r.skipped_duplicate) + ' · 반려된 동일 근거 ' + esc(r.skipped_rejected) + ' · 알 수 없거나 비활성 분야 ' + esc(r.skipped_unknown_domain) + '</div></div>' +
+      (per.length ? '<table class="tbl"><thead><tr><th>분야</th><th>새 제안</th></tr></thead><tbody>' +
+        per.map(([k, v]) => '<tr><td>' + esc(k) + '</td><td>' + esc(v) + '</td></tr>').join("") + '</tbody></table>' : '<div class="meta">분야별 새 제안 없음</div>') +
+      '<div style="margin-top:8px"><a class="link" href="/ontology.html" target="_blank" rel="noopener">전문가 검수 화면 열기 ↗</a></div>';
+    if (!dry) refreshOntology();
+  } catch (e) { $("ontoGenMsg").textContent = String(e); }
+  finally { btns.forEach((b) => { b.disabled = false; }); }
+}
+$("ontoDry").onclick = () => ontoGenerate(true);
+$("ontoGen").onclick = () => ontoGenerate(false);
+
 wireTabs();
 if (!$("u-api").hidden) refreshApiUsage();
 refreshBackups();
 refreshBuckets();
 refreshMining();
 refreshSynCounts();
+refreshOntology();
 
 refresh();
 scheduleAuto();

@@ -112,12 +112,12 @@ def verdict(c, pid, verdict="confirm", who="Kim", headers=None, nn=None, **kw):
 
 ROUTES = [
     ("GET", "/domains", None), ("GET", "/proposals", None), ("GET", "/proposals/x", None),
-    ("GET", "/confirmed", None), ("GET", "/metrics", None), ("GET", "/proposals/x/nonce?decided_by=Kim", None),
+    ("GET", "/proposals/x/context", None), ("GET", "/confirmed", None), ("GET", "/metrics", None), ("GET", "/proposals/x/nonce?decided_by=Kim", None),
     ("POST", "/proposals/x/verdict", {"verdict": "confirm", "nonce": "n", "decided_by": "Kim"}),
     ("POST", "/proposals/x/revoke", {"nonce": "n", "rationale": "r", "decided_by": "Kim"}),
     ("POST", "/proposals", {"kind": "component_domain", "subject": "a", "value": "Linux", "domain_key": "Linux",
                             "rationale": "r"}),
-    ("GET", "/experts", None), ("POST", "/experts", {"domain_key": "Linux", "principal_name": "Kim"}),
+    ("GET", "/experts", None), ("GET", "/experts/mine?name=Kim", None), ("POST", "/experts", {"domain_key": "Linux", "principal_name": "Kim"}),
     ("DELETE", "/experts?domain_key=Linux&principal_name=Kim", None),
     ("POST", "/generate", None), ("POST", "/generate?dry_run=true", None),
 ]
@@ -590,3 +590,92 @@ def test_auth_on_senior_on_roster_full_cycle(mk, seeded):
                json={"verdict": "confirm", "nonce": c.get(f"{P}/proposals/{br}/nonce", headers=h).json()["nonce"]})
     assert r.status_code == 200 and r.json()["proposal"]["status"] == "confirmed"
     assert c.get(f"{P}/confirmed").json()[0]["proposal_id"] == br
+
+
+# ------------------------------------------------------------------ GET /experts/mine
+
+def _mine(c, params=None, headers=None):
+    return c.get(f"{P}/experts/mine", params=params, headers=headers)
+
+
+def test_mine_auth_off_matches_name_with_normalization_and_returns_only_own_rows(mk):
+    c = mk()
+    svc.add_expert("Database", "Kim", "root")
+    svc.add_expert("Linux", "  KIM  ", "root")
+    svc.add_expert("Storage", "Lee", "root")
+    r = _mine(c, {"name": "kim"})
+    assert r.status_code == 200
+    assert r.json() == [{"domain_key": "Database", "principal_name": "Kim"},
+                        {"domain_key": "Linux", "principal_name": "KIM"}]
+    assert _mine(c, {"name": "  KIM "}).json() == r.json()
+    assert _mine(c, {"name": "Lee"}).json() == [{"domain_key": "Storage", "principal_name": "Lee"}]
+    assert _mine(c, {"name": "nobody"}).json() == []
+
+
+def test_mine_nfc_normalization(mk):
+    c = mk()
+    svc.add_expert("Database", "José", "root")  # precomposed
+    assert _mine(c, {"name": "José"}).json() == [{"domain_key": "Database", "principal_name": "José"}]
+
+
+def test_mine_excludes_inactive_rows(mk):
+    c = mk()
+    svc.add_expert("Database", "Kim", "root")
+    svc.add_expert("Linux", "Kim", "root")
+    svc.remove_expert("Linux", "Kim")
+    assert _mine(c, {"name": "Kim"}).json() == [{"domain_key": "Database", "principal_name": "Kim"}]
+
+
+@pytest.mark.parametrize("params,code", [
+    (None, 400), ({"name": ""}, 400), ({"name": "   "}, 400), ({"name": "a\x00b"}, 400), ({"name": "a\x07b"}, 400),
+    ({"name": "N" * 129}, 400), ({"name": "<img src=x onerror=1>' OR 1=1 --"}, 200),
+])
+def test_mine_auth_off_name_validation(mk, params, code):
+    r = _mine(mk(), params)
+    assert r.status_code == code, r.text
+    if code == 200:
+        assert r.json() == []
+
+
+def test_mine_auth_on_uses_principal_and_ignores_name_param(mk):
+    c = mk("apikey")
+    svc.add_expert("Database", "kim", "root")
+    svc.add_expert("Linux", "Lee", "root")
+    r = _mine(c, headers=H("tok-kim"))
+    assert r.status_code == 200 and r.json() == [{"domain_key": "Database", "principal_name": "kim"}]
+    r = _mine(c, {"name": "Lee"}, headers=H("tok-kim"))  # cannot ask for somebody else's rows
+    assert r.json() == [{"domain_key": "Database", "principal_name": "kim"}]
+    assert _mine(c, headers=H("tok-lee")).json() == [{"domain_key": "Linux", "principal_name": "Lee"}]
+    assert _mine(c, headers=H("tok-viewer")).json() == []  # any authenticated role; no rows
+
+
+def test_mine_auth_on_anonymous_is_401(mk):
+    c = mk("apikey")
+    svc.add_expert("Database", "anonymous", "root")
+    assert _mine(c).status_code == 401
+    assert _mine(c, {"name": "anonymous"}).status_code == 401
+    assert _mine(c, headers=H("tok-bogus")).status_code == 401
+
+
+def test_mine_does_not_collide_with_admin_experts_routes(mk):
+    c = mk("apikey")
+    svc.add_expert("Database", "kim", "root")
+    assert c.get(f"{P}/experts", headers=H("tok-kim")).status_code == 403  # still admin-only
+    assert c.get(f"{P}/experts", headers=H("tok-admin")).status_code == 200
+    assert _mine(c, headers=H("tok-kim")).status_code == 200
+
+
+def test_service_list_domains_of_expert_validation():
+    for bad in (None, "", "  ", 5, "a\x00", "x" * 129):
+        with pytest.raises(svc.OntologyError) as e:
+            svc.list_domains_of_expert(bad)
+        assert e.value.status_code == 400
+
+
+@pytest.mark.parametrize("mode", ["false", "0"])
+def test_mine_with_inconsistent_auth_mode_values_fails_closed(mk, mode):
+    # require_roles treats these as "off" while authz.auth_enabled does not: the route must not fall back to a
+    # client-supplied name (it would let anyone read someone else's rows) -> 401.
+    c = mk(mode)
+    svc.add_expert("Database", "Kim", "root")
+    assert _mine(c, {"name": "Kim"}).status_code == 401

@@ -34,6 +34,7 @@ router = APIRouter(prefix="/v1/ontology", tags=["ontology-review"], dependencies
 _AUTHOR = require_roles("author", "senior", "admin")
 _SENIOR = require_roles("senior", "admin")
 _ADMIN = require_roles("admin")
+_ANY = require_roles("viewer", "author", "senior", "admin")  # any authenticated principal
 
 
 class VerdictIn(BaseModel):
@@ -102,6 +103,12 @@ def get_one(proposal_id: str) -> dict[str, Any]:
     return _call(svc.get_proposal, proposal_id)
 
 
+@router.get("/proposals/{proposal_id}/context")
+def get_context(proposal_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Evidence documents mentioning the proposal's subject (limit 1..5, validated by the service -> 400)."""
+    return _call(svc.proposal_context, proposal_id, limit)
+
+
 @router.get("/confirmed")
 def get_confirmed() -> list[dict[str, Any]]:
     return _call(svc.confirmed_state)
@@ -147,6 +154,18 @@ def post_proposal(body: ProposalIn, principal: Principal = Depends(_AUTHOR)) -> 
 
 
 # ---------------------------------------------------------------- admin
+
+@router.get("/experts/mine")
+def get_my_domains(name: Optional[str] = None, principal: Principal = Depends(_ANY)) -> list[dict[str, Any]]:
+    """Domains where the caller is an active expert. Auth on: the principal's name (the `name` param is ignored,
+    so nobody can look up another person); auth off: the self-reported `name` (required)."""
+    if auth_enabled(get_settings().auth_mode):
+        if principal.auth_via == "anonymous":
+            raise HTTPException(status_code=401, detail="authentication required (Bearer token or X-API-Key)",
+                                headers={"WWW-Authenticate": "Bearer"})
+        name = principal.name
+    return _call(svc.list_domains_of_expert, name)
+
 
 @router.get("/experts")
 def get_experts(domain: Optional[str] = Query(None, max_length=64), include_inactive: bool = False,

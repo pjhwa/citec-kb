@@ -18,6 +18,8 @@ from sqlalchemy import Integer, case, cast, func, select
 from sqlalchemy.exc import DataError, IntegrityError, StatementError
 
 from app.db.models import (
+    Chunk,
+    Document,
     LexiconTerm,
     OntologyDomain,
     OntologyExpert,
@@ -32,6 +34,10 @@ KINDS = ("component_domain", "component_broader")
 STATUSES = ("proposed", "confirmed", "rejected", "revoked", "superseded")
 SORTS = ("recent", "mentions")
 _MAX_LIMIT = 500
+_CONTEXT_MAX_LIMIT = 5
+_CONTEXT_SCAN_CAP = 1000  # same bound as proposers.DOC_MENTION_CAP: first N matching chunks by id
+_CONTEXT_NAME_LIMIT = 8  # canonical + up to 7 variants, as in proposers.count_doc_mentions
+_SNIPPET_MAX = 300
 # Advisory-lock names. Postgres hashtext() values on PG16 (a DB test pins them and checks they differ
 # from each other and from the other advisory keys in the codebase):
 #   hashtext('ontology_review.confirm')  = 1597595853
@@ -221,6 +227,63 @@ def get_proposal(proposal_id: str) -> dict[str, Any]:
         out = _proposal_dict(p)
         out["verdicts"] = [_verdict_dict(v) for v in vs]
         return out
+
+
+def _snippet(text: str, names: list[str]) -> str:
+    """Plain-text window (<= _SNIPPET_MAX chars) around the first literal occurrence of any name; falls back to the
+    chunk start when the tsquery matched without a literal substring (e.g. punctuation differences)."""
+    flat = "".join(ch for ch in " ".join((text or "").split()) if unicodedata.category(ch) not in ("Cc", "Cf"))
+    low = flat.casefold()
+    hits = [i for i in (low.find(n.casefold()) for n in names) if i >= 0]
+    if len(low) != len(flat):  # casefold changed the length (e.g. ß): offsets are unreliable, use the start
+        hits = []
+    start = max(0, min(hits) - 100) if hits else 0
+    out = flat[start:start + _SNIPPET_MAX]
+    return out.strip()
+
+
+@_guard
+def list_domains_of_expert(name: str) -> list[dict[str, str]]:
+    """The caller's own ACTIVE roster rows (matched with normalize_name), never anybody else's."""
+    clean = _clean(name, "name", _MAX_PRINCIPAL)
+    if not clean:
+        raise OntologyError(400, "name is required")
+    with session_scope() as s:
+        rows = s.scalars(select(OntologyExpert).where(
+            OntologyExpert.principal_key == normalize_name(clean), OntologyExpert.active.is_(True))
+            .order_by(OntologyExpert.domain_key)).all()
+        return [{"domain_key": e.domain_key, "principal_name": e.principal_name} for e in rows]
+
+
+@_guard
+def proposal_context(proposal_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Up to `limit` (1..5) distinct active documents whose active chunks mention the proposal's subject
+    (canonical name + lexicon variants, same phrase match as proposers.count_doc_mentions)."""
+    proposal_id = _ident(proposal_id, "proposal_id")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _CONTEXT_MAX_LIMIT:
+        raise OntologyError(400, f"limit must be an integer 1..{_CONTEXT_MAX_LIMIT}")
+    with session_scope() as s:
+        p = s.get(OntologyProposal, proposal_id)
+        if not p:
+            raise OntologyError(404, "proposal not found")
+        variants = s.scalar(select(LexiconTerm.variants).where(LexiconTerm.canonical == p.subject)) or []
+        names: list[str] = []
+        for n in (p.subject, *variants):
+            if n and n.strip() and n not in names:
+                names.append(n)
+        names = names[:_CONTEXT_NAME_LIMIT]
+        tsq = functools.reduce(lambda a, b: a.op("||")(b), [func.phraseto_tsquery("simple", n) for n in names])
+        hits = (select(Chunk.id, Chunk.document_id).where(Chunk.is_active.is_(True), Chunk.tsv.op("@@")(tsq))
+                .order_by(Chunk.id).limit(_CONTEXT_SCAN_CAP).subquery())
+        first = (select(hits.c.document_id, func.min(hits.c.id).label("cid")).group_by(hits.c.document_id)
+                 .subquery())
+        rows = s.execute(
+            select(Document.id, Document.external_id, Document.title, Document.source_type, Document.source_uri,
+                   Chunk.text)
+            .join(first, Document.id == first.c.document_id).join(Chunk, Chunk.id == first.c.cid)
+            .where(Document.status == "active").order_by(first.c.cid, Document.id).limit(limit)).all()
+        return [{"document_id": r[0], "external_id": r[1], "title": r[2], "source_type": r[3],
+                 "source_uri": r[4], "snippet": _snippet(r[5], names)} for r in rows]
 
 
 @_guard
