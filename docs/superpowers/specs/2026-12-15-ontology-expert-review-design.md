@@ -170,3 +170,13 @@ confirmed ──(같은 subject에 새 상위 확정)──▶ superseded      (
 - **3단계 생성**: (1) 짧은 읽기 세션으로 컴포넌트·열린 제안·물어본 기록을 읽는다, (2) LLM 제안기는 DB 연결·락 없이 호출한다, (3) 쓰기 트랜잭션에서 advisory lock을 잡고 열린 중복·반려 지문을 다시 검사한 뒤 제안과 기록을 저장한다.
 - **비용·안정 제한**: 온도 0, 실행당 `ONTOLOGY_LLM_MAX_CALLS`, 배치당 `ONTOLOGY_LLM_BATCH_SIZE`, 전체 `ONTOLOGY_LLM_DEADLINE_SECONDS`(새 호출을 시작하지 않을 뿐 진행 중 호출은 끝까지 기다린다), 연속 3개 배치 실패 시 LLM 단계 중단, 키·크레딧 오류(`LLMUnavailable`)면 즉시 중단. 어느 경우든 규칙 제안은 저장된다.
 - **제안 기록**: `proposer_kind='llm'`, `proposer_detail={model, prompt_version}`, `confidence`는 모델 자기 보고값, `evidence={rule: "llm_domain_classification", model, prompt_version, reason?}`(`reason`은 평문 200자 이내). **지문은 `(kind, subject, value)`와 고정 근거 `{rule: "llm_domain_classification"}`로만** 계산하므로 신뢰도·reason·모델·프롬프트 버전이 바뀌어도 반려된 제안이 되살아나지 않는다. 자동 확정은 없다.
+
+**투영기 세부 규칙 (PR 4)**
+- 플래그 `ONTOLOGY_PROJECT_ENABLED`(기본 꺼짐)는 `cli project`의 **쓰기**만 막는다(종료 코드 4, 드라이버·Postgres 접속 전에 거부). `project --dry-run`과 `verify`는 읽기 전용(READ 세션, Postgres `SET TRANSACTION READ ONLY`)이라 꺼져 있어도 허용되고 락도 잡지 않는다.
+- 종료 코드: 0 성공, 1 오류(Neo4j/Postgres 연결·`neo4j` 패키지 없음 등, 부분 적용 없음), 2 사용법, 3 advisory lock 사용 중(아무것도 안 씀), 4 비활성. `verify`는 불일치가 있어도 0이고 `--strict`일 때만 1.
+- `Component`는 MATCH만 한다. 그래프에 없는 하위/상위의 사실은 건너뛰고 `skipped_missing_component`(엣지 수)·`missing_components`(이름)로 보고하며 노드는 만들지 않는다. `Domain`은 `ontology_domains`에서 MERGE(`label`, `sort_order`, `active`)하고 `Domain.key` 고유 제약을 첫 쓰기에서 보장한다.
+- 투영하지 않고 보고하는 경우: BROADER 사이클(자기 참조 포함, `skipped_cycle`), 한 하위에 확정 상위가 둘(`skipped_conflict`), `ontology_domains`에 없는 분야 값(`skipped_unknown_domain`). Postgres가 이미 막는 상태이므로 방어선이다.
+- 쓰기는 Neo4j 트랜잭션 하나(Domain MERGE, 제거, 중복 정리, 추가)이며 상위 교체는 원자적이다. 모든 DELETE는 `WHERE r.tag = 'CONFIRMED'`를 가지며 노드는 지우지 않는다. 엣지는 `MERGE (a)-[r:REL {tag:'CONFIRMED'}]->(b)`로 만들어 비-CONFIRMED 관계와 섞이지 않고 중복되지 않는다. 값은 모두 쿼리 파라미터다.
+- `sync_cli`와 같은 advisory lock을 non-blocking으로 잡고(못 잡으면 `skipped_lock`) 항상 해제한다.
+- 스키마 v2(`version: 2`): `Domain`, `IN_DOMAIN`, `BROADER`, `C-REL-TAG`에 `CONFIRMED`. 감사 규칙 `BROADER_CYCLE`은 깊이 상한 20(`BROADER_CYCLE_MAX_DEPTH`)이고 그보다 긴 사이클은 잡지 못한다.
+- `verify`는 `missing_in_graph`, `extra_in_graph`(중복 복사본 포함), `unprojectable`(확정이지만 Component 노드가 없어 투영 불가 — 보고만 하고 `ok`에는 영향 없음)을 낸다.
