@@ -194,8 +194,132 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 - 규칙 제안기(키워드 규칙 + 이름 포함 관계)가 기본이고 LLM 제안기는 선택이다. 정밀도는 키워드 품질에 달려 있어 전문가 반려가 정상 흐름이다.
 - `modify`는 `component_broader`만, 분야 변경은 불가(반려 + 새 사람 제안).
 
-## 이후 PR이 추가할 것
+## 운영 적용 절차 (최종)
 
-(PR 3 — LLM 제안기 — 와 PR 4 — Neo4j 투영기 — 는 각각 위 절에 있다.)
+모든 단계는 **앞 단계가 정상임을 확인한 뒤** 넘어간다. 1단계(배포)까지는 기능이 꺼져 있어 운영 동작이 바뀌지 않는다.
+**무엇이 어디서 검증되었는지:** 개발 서버 api 컨테이너에서는 `python -m app.ontology_review.cli`의 import와 `--help`(`/app`에서 실행),
+그리고 감사 스크립트 실행만 확인했다(개발 DB에는 아직 이 기능의 마이그레이션이 적용되지 않았다). DB를 쓰는 하위 명령
+(`experts`/`generate`/`project`)과 화면·API 동작은 스크래치 Postgres·Neo4j에서 검증했고, **개발/운영 Postgres·Neo4j에서는 한 번도 실행하지 않았다.**
+특히 `project`(그래프 쓰기)는 스크래치 Neo4j에서만 실행했다. LLM 경로도 실제 호출은 한 번도 하지 않았다(가짜 클라이언트로만 검증).
+따라서 첫 적용은 반드시 개발 서버에서 이 절차 전체를 먼저 한 번 수행한 뒤 운영에 적용한다.
 
-- 마지막: 운영 반영 절차(배포·플래그 순서·롤백) 최종본.
+### 0. 사전 확인
+
+- 사내 GitHub(`code.sdsdev.co.kr`)의 `main`에 이 기능의 PR(#71·#72·#73·#75)이 들어왔는지 확인한다(github.com → 사내 반영은 기존 방식).
+- DB 백업: `scripts/backup_postgres.sh`. 마이그레이션은 **새 테이블만 추가**(0027 `ontology_*` 5개, 0028 `ontology_llm_asks`)하고 기존 테이블을 바꾸지 않지만, 배포 전 백업은 습관으로 둔다.
+- 이미지 재빌드는 필요 없다. api 이미지에는 `PyYAML`과 `neo4j` 드라이버가 이미 들어 있다:
+  `docker compose exec -T api python -c "import yaml, neo4j; print('ok')"`.
+- 그래프(Neo4j) 백업: `docs/BACKUP_RESTORE.md`에는 Neo4j 절차가 없다. 투영기는 `tag='CONFIRMED'`인 `IN_DOMAIN`/`BROADER`만 건드리고
+  기존 관계·노드는 건드리지 않으므로 아래 롤백 Cypher로 되돌릴 수 있다. 그래프 전체 백업이 필요하면 조직 절차를 따른다.
+
+### 1. 코드 배포 (기능 꺼짐)
+
+```bash
+cd ~/citec-kb
+scripts/git_pull_deploy.sh --dry-run          # 적용될 커밋과 위험 파일 확인
+scripts/git_pull_deploy.sh --force-image-diff -y --services "api"
+```
+
+- `--force-image-diff`가 필요한 이유: 이 저장소의 앞선 변경(스키마 감사 PR)이 `requirements*.txt`에 `PyYAML`을 추가했기 때문에 스크립트가 중단한다. 이미지에 이미 있으므로 무시해도 안전하다(위 사전 확인).
+- `--services "api"`: 마이그레이션과 새 코드는 api 재시작으로 적용된다(`api-entrypoint.sh`가 `alembic upgrade head`). 화면 파일은 bind-mount라 `web` 재시작은 필요 없다.
+- 확인:
+  ```bash
+  docker compose exec -T api python -m alembic current       # 20261215_0028 (head)
+  curl -s http://localhost:8573/v1/ontology/domains           # {"detail":"ontology review disabled"} (플래그 꺼짐이 정상)
+  curl -s http://localhost:8573/v1/health
+  ```
+- 롤백: 스크립트는 헬스체크 실패 시 직전 커밋으로 자동 복구한다. 테이블은 그대로 둬도 무해하다(`downgrade`는 판정 이력을 지우므로 하지 않는다).
+
+### 2. 인증 결정 (전문가를 쓰기 전에)
+
+`AUTH_MODE=off`에서는 확정자 이름이 **자기 신고**라 분야 권한(담당자 명단)이 사칭을 막지 못한다. 감사 이력으로만 의미가 있다.
+분야별 전문가 구분을 실제로 강제하려면 인증을 켠다(`docs/AUTH_ENABLEMENT.md`). 켠다면:
+
+- 전문가에게는 **`senior` 역할의 사람용 토큰**을 발급하고, 토큰 **이름(`name`)은 사람마다 고유**해야 한다. 이름이 없는 토큰은 모두 `"user"`가 되어 서로 다른 사람이 같은 담당자로 취급된다.
+- 발급 옵션은 `python3 scripts/issue_system_token.py --help`와 `docs/AUTH_ENABLEMENT.md`를 따른다(`senior`/`admin`은 `--allow-privileged`).
+- `AUTH_MODE`에는 `off` 또는 켜진 모드만 쓴다. `false`/`0`은 `deps.py`와 `principal.py`가 다르게 해석한다(기존 인증 계층의 불일치).
+
+### 3. 검수 기능 켜기
+
+`.env`에 추가하고 api 컨테이너를 **재생성**한다. 환경변수는 컨테이너 생성 시점에 고정되므로 `docker compose restart`로는 반영되지 않는다.
+
+```bash
+echo 'ONTOLOGY_REVIEW_ENABLED=true' >> .env
+docker compose up -d api
+curl -s http://localhost:8573/v1/ontology/domains | head -c 200       # 분야 11개
+```
+
+`ONTOLOGY_ADMIN_OVERRIDE`(관리자가 명단 밖 분야를 대행)는 기본 꺼짐 그대로 둔다. 필요할 때만 같은 방식으로 켠다.
+
+### 4. 담당자 등록과 제안 생성
+
+```bash
+# 담당자 (또는 admin.html → 지식 관리 → "온톨로지 확정" 탭)
+docker compose exec -T api python -m app.ontology_review.cli experts add Database "홍길동" --by 관리자
+docker compose exec -T api python -m app.ontology_review.cli experts list
+
+# 규칙 제안 (LLM 없이)
+docker compose exec -T api python -m app.ontology_review.cli generate --dry-run --no-llm
+docker compose exec -T api python -m app.ontology_review.cli generate --no-llm
+```
+
+- 담당자가 없는 분야의 제안은 판정할 수 없다. `GET /v1/ontology/metrics`의 `domains_without_experts`와 admin 탭 경고로 확인한다.
+- 규칙 제안기는 분류 체계 키워드로만 분야를 제안한다. 개발 시드 기준 컴포넌트 75개 중 28개에 분야가 제안되며, 오탐(예: `Docker`→Kubernetes)은 전문가가 반려하는 것이 정상 흐름이다.
+- 시범: 한 분야부터 시작해 `ontology.html`에서 확정/반려/수정을 해 보고, 판정 이력(`GET /v1/ontology/proposals/{id}`)을 확인한다.
+
+### 5. LLM 제안 (선택, 처음 실제 호출)
+
+LLM 경로는 **지금까지 실제 호출로 검증된 적이 없다**(형식 준수율·정확도·비용·지연 미측정). 제공자로 나가는 데이터는 컴포넌트 이름·변형어·분야 키뿐이며, 사용 중인 백엔드(OpenRouter/Fabrix)로 보내도 되는지 먼저 확인한다.
+
+```bash
+printf 'ONTOLOGY_LLM_ENABLED=true\nONTOLOGY_LLM_MAX_CALLS=1\n' >> .env
+docker compose up -d api
+docker compose exec -T api python -m app.ontology_review.cli generate --dry-run   # LLM을 부르지 않는다
+docker compose exec -T api python -m app.ontology_review.cli generate             # 호출 1회
+```
+
+결과(분야 정확도, 형식 오류 `discarded_items`, 응답 시간)를 보고 `ONTOLOGY_LLM_MAX_CALLS`를 단계적으로 올린다. 긴 실행은 API가 아니라 CLI로 한다.
+이미 질문한 컴포넌트는 다시 묻지 않으며(`ontology_llm_asks`), 다시 묻고 싶으면 `--retry-llm` 또는 프롬프트 버전 변경.
+
+### 6. Neo4j 투영 (확정 결과를 그래프에 반영)
+
+전제: 전문가 확정이 쌓여 있고(`GET /v1/ontology/confirmed`), 그래프 백필/동기화가 돌고 있지 않을 때.
+투영은 **운영 그래프에 쓰는 유일한 단계**이므로 읽기 전용 점검을 먼저 한다.
+
+1. 투영 전 감사 기준선(읽기 전용, `docs/ONTOLOGY_AUDIT.md`의 컨테이너 절차). 투영 전에는 `IN_DOMAIN`/`BROADER`가 0건이어야 한다.
+2. 플래그: `.env`에 `ONTOLOGY_PROJECT_ENABLED=true` → `docker compose up -d api`.
+3. 읽기 전용 확인 (플래그와 `--yes` 없이도 동작):
+   ```bash
+   docker compose exec -T api python -m app.ontology_review.cli verify
+   docker compose exec -T api python -m app.ontology_review.cli project --dry-run
+   ```
+   출력의 `neo4j: host:port`가 **의도한 인스턴스**(컨테이너 안에서는 compose의 `neo4j:7687`)인지, `postgres:`가 운영 DB인지 확인한다.
+   호스트 셸에서 `NEO4J_URI` 없이 실행하면 설정 기본값(`localhost:8579` = 개발 인스턴스)을 가리킨다.
+   `skipped_missing_component`(그래프에 Component 노드가 없는 확정 항목)와 `skipped_*`를 확인한다.
+4. 실제 반영:
+   ```bash
+   docker compose exec -T api python -m app.ontology_review.cli project --yes
+   docker compose exec -T api python -m app.ontology_review.cli verify --strict   # 차이 0이면 exit 0
+   ```
+   종료 코드: 2 `--yes` 누락(쓰기 없음), 3 락 사용 중(백필 진행 중, 나중에 재시도), 4 플래그 꺼짐, 5 대량 삭제 가드
+   (기존 확정 관계가 있는데 목표가 비었거나 삭제가 10건 초과·50% 초과 — 잘못된 DB를 가리키는 사고를 막는 장치이며, 정말 마지막 확정을 철회한 경우에만 `--allow-large-removal`).
+5. 투영 후 감사 재실행: `UNDECLARED_*`·`C-REL-TAG`·`DOMAIN_RANGE:*` 0건, `BROADER_CYCLE` 0건이어야 한다.
+6. 이후 확정이 늘 때마다 `project --yes`를 다시 실행한다(**자동 주기 실행은 아직 없다**).
+
+롤백(투영 취소): 먼저 건수를 읽고 확인한 뒤 지운다. `CONFIRMED` 관계만 지워지며 다른 관계·노드는 그대로다.
+```cypher
+MATCH ()-[r:IN_DOMAIN|BROADER {tag:'CONFIRMED'}]->() RETURN type(r), count(r);
+MATCH ()-[r:IN_DOMAIN|BROADER {tag:'CONFIRMED'}]->() DELETE r;
+```
+
+### 7. 기능 끄기 (언제든)
+
+`.env`에서 해당 플래그를 `false`로 바꾸고 `docker compose up -d api`. 화면과 API는 404(기능 꺼짐)가 되고, 데이터(제안·판정 이력)는 그대로 남는다.
+
+### 알려진 제약 요약
+
+- `AUTH_MODE=off`: 확정자 이름이 자기 신고. 인증을 켜야 분야 권한이 실제로 강제된다.
+- LLM 제안기는 실제 호출 미검증. 규칙 제안기는 키워드가 없는 컴포넌트(Redis, Kafka, F5 등)에 분야를 제안하지 못한다.
+- 투영의 이름 매칭은 정확한 문자열 일치(대소문자/NFC 차이는 건너뜀), 한 트랜잭션 60초 제한, `BROADER_CYCLE`은 깊이 20까지.
+- 철회는 대체를 되돌리지 않는다(이전 상위 자동 복원 없음).
+- 거절/철회/대체된 제안의 목록 화면은 없다(이력은 확정 카드와 API로 확인).
