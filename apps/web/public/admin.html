@@ -2562,6 +2562,8 @@ $("ontoDry").onclick = () => ontoGenerate(true);
 $("ontoGen").onclick = () => ontoGenerate(false);
 
 wireTabs();
+/* 저장된 탭이 체크아이템 갱신이면 클릭 없이 열리므로 여기서 미리보기를 불러온다 */
+if (!$("ingest-ci").hidden) refreshCiPreview();
 if (!$("u-api").hidden) refreshApiUsage();
 refreshBackups();
 refreshBuckets();
