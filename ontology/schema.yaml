@@ -1,0 +1,33 @@
+# 지식 그래프(Neo4j) 온톨로지 — 단일 출처.
+# 코드(app/graph/*.py)와의 일치는 apps/api/tests/test_ontology_code_consistency.py가 강제한다.
+# 변경 방법: docs/ONTOLOGY_AUDIT.md
+version: 1
+
+classes:
+  Document:       { key: id }
+  FailureBucket:  { key: id }
+  Component:      { key: canonical_name }
+  BusinessEntity: { key: id }
+  UnresolvedPage: { key: external_id, kind: placeholder }  # 코퍼스에 없는 부모 페이지 자리표시
+  GraphMeta:      { key: key, kind: meta }                 # generation 마커 등 운영 메타
+
+relations:
+  # 저장 방향이 뒤집혀 있다: (부모)-[:PARENT_OF]->(자식 Document)
+  PARENT_OF:       { from: [Document, UnresolvedPage], to: [Document] }
+  HAS_COMPONENT:   { from: [Document], to: [Component] }
+  MENTIONS_ENTITY: { from: [Document], to: [BusinessEntity] }
+  REFERENCES:      { from: [Document, FailureBucket], to: [Document] }
+  HAS_EVIDENCE:    { from: [FailureBucket], to: [Document] }
+  SIMILAR_TO:      { from: [FailureBucket], to: [FailureBucket] }
+
+constraints:
+  # info: 자리표시 Document는 정상적인 일시 상태다(Neo4jClient._merge_edges가 엣지 대상으로
+  # MERGE (t:Document {id})를 만들고, 실제 문서가 sync되면 채워진다). 고립된 유령은
+  # GHOST_NODE가 이미 따로 잡으므로 여기서는 이중 집계를 피해 info로 둔다.
+  - { id: C-DOC-SOURCE-TYPE, kind: required_property, class: Document,
+      property: source_type, severity: info }
+  - { id: C-FB-NAME, kind: required_property, class: FailureBucket,
+      property: bucket_name, severity: warn }
+  # 모든 관계는 tag(EXTRACTED|INFERRED)를 가져야 한다.
+  - { id: C-REL-TAG, kind: rel_property_in, property: tag,
+      values: [EXTRACTED, INFERRED], severity: warn }
