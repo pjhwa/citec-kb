@@ -129,3 +129,36 @@ confirmed ──(같은 subject에 새 상위 확정)──▶ superseded      (
 - 인증이 꺼진 환경에서는 분야 권한이 이름 문자열 신뢰에 의존한다(6절).
 - LLM 경로는 개발 환경의 크레딧 부족으로 실제 호출 검증이 어려울 수 있다. 가짜 클라이언트 테스트가 기본이다.
 - 컴포넌트 목록(`lexicon_terms`) 규모와 품질에 따라 초기 제안 수가 많을 수 있다. 문서 언급 빈도순 정렬과 분야별 큐로 완화한다.
+
+## 13. 구현 중 확정된 세부 규칙 (앞 절과 다르면 이 절이 우선)
+
+독립 리뷰와 구현 과정에서 확정·변경된 규칙이다. 결정 근거는 각 PR의 리뷰 기록과 커밋 메시지에 있다.
+
+**데이터 모델 (3절 보강)**
+- `ontology_experts`에 정규화 키 `principal_key`를 두고 `UNIQUE(domain_key, principal_key)`로 중복을 막는다(`principal_name`은 표시용). 같은 키를 다시 등록하면 기존 행을 돌려주거나(활성) 재활성화한다(비활성). 제거는 `active=false`(soft delete)이고, 없는 담당자 제거는 404.
+- `ontology_proposals.superseded_by`(자기 FK, `ON DELETE SET NULL`): 새 확정이 이전 확정을 대체하면 이전 제안들에 새 제안 id를 기록한다. 대체된 제안에는 판정 행을 만들지 않는다(판정 `verdict` CHECK에 supersede 값이 없다). 감사는 이 컬럼으로 추적한다.
+- `ontology_nonces`에 `issued_to`, `issued_at`을 둔다. nonce는 발급 대상(정규화한 행위자 이름)에 묶이며, 판정 시 `decided_by`가 같아야 한다(다르면 403).
+- `ontology_verdicts`에는 `BEFORE UPDATE OR DELETE` 트리거 외에 `BEFORE TRUNCATE` 문장 트리거도 있다. 테스트 정리는 `ALTER TABLE ... DISABLE TRIGGER USER` 후 TRUNCATE.
+- 컨펌/수정(`confirm`/`modify`) 트랜잭션은 전역 advisory lock(`pg_advisory_xact_lock(hashtext('ontology_review.confirm'))`)으로 직렬화한다(A→B와 B→A를 동시에 확정할 때 사이클 검사를 둘 다 통과하는 경쟁 상태 방지). 제안 생성도 `hashtext('ontology_review.generate')`로 직렬화한다. 두 키는 코드베이스의 다른 advisory 키와 겹치지 않음을 테스트가 확인한다.
+
+**판정 규칙 (4·6절 보강)**
+- `revoke`는 `reject`/`modify`와 같이 사유(rationale)가 필수다(없으면 400).
+- `modify`: `component_broader`에서만, 최종 값은 **같은 분야에 제안 중/확정된 제안의 대상인 기존 컴포넌트**(`lexicon_terms.canonical`이면서 해당 분야의 `proposed`/`confirmed` 제안의 `subject`)여야 하며 자기 자신이나 원래 값과 같으면 안 된다(422).
+- 닫힌 제안(`rejected`/`revoked`/`superseded`)에는 nonce를 발급하지 않는다(409).
+- 이름 정규화는 `service.normalize_name` 하나로 통일한다(NFC → 공백 정리 → trim → casefold). 담당자 명단 대조, nonce 바인딩, authz 모두 이것을 쓴다.
+- 입력 검증: 필드 최대 길이(id·nonce 64, subject/value/final_value 256, domain_key 64, 이름류 128, `auth_via` 16, rationale 4000), NUL·제어문자·잘못된 타입은 모두 `OntologyError(400)`이며 DB 예외가 500으로 새지 않는다. `limit`/`offset`은 bool을 거부하고, 알 수 없는 분야 필터는 404.
+- 라우터는 nonce 발급과 판정에 **`ActorDecision.name`(권한 정책이 확정한 이름) 하나**를 쓴다. 인증이 켜져 있으면 요청의 `decided_by`는 무시한다.
+- `GET /experts`는 관리자 전용이다.
+
+**제안 생성 (5절 보강)**
+- 상위(broader) 규칙: 하위 컴포넌트(`subject`)의 **주 분야**(규칙 분야 중 분류 체계 순서상 첫 번째)를 후보가 분야 집합에 포함해야 하고, 제안의 `domain_key`는 하위의 주 분야다. 예: `Oracle Linux`는 주 분야가 Linux이므로 Database의 `Oracle` 아래로 제안되지 않는다. 근거(evidence)에는 `{rule, contained, primary_domain}`이 들어간다.
+- 토큰화: NFC 정규화 후 casefold, 토큰은 `[a-z0-9]+` 연속, 한글 연속, 그 외 문자 연속. 공백·`_`·`-`·구두점은 구분자, 문자 종류가 바뀌면 분리. 상위 후보는 하위의 연속된 토큰 부분열이면서 토큰 수가 더 적은 다른 컴포넌트이고, 가장 긴 일치(토큰 수 → 글자 수 → casefold 순)를 고른다. "Oracle"은 "Oraclevm"/"Oracle19c"에는 맞지 않고 "Oracle RAC"/"Oracle을"에는 맞는다.
+- `matched_keywords`는 casefold·중복 제거·정렬해서 저장한다(대소문자 변형 추가가 지문을 바꿔 반려된 제안을 되살리지 않게).
+- 지문(`fingerprint`)은 `doc_mentions`·`doc_mentions_capped`를 제외한 근거로 계산한다(말뭉치가 커지면서 값이 변해 반려 지문이 무력화되는 것을 막는다).
+- `doc_mentions`: `chunks.tsv`를 `phraseto_tsquery('simple', …)`로 정규 이름과 최대 7개 변형어를 OR로 매칭한 활성 청크 중 **`chunks.id` 순 앞 1000개**의 서로 다른 문서 수. 상한에 닿으면 `doc_mentions_capped=true`이며 그 값은 하한이다. `sort=mentions`는 근사 정렬이다.
+- `generate_proposals`는 `dry_run`(저장·언급 계산 없음)과 `skipped_unknown_domain` 카운터를 가진다. 열린 중복/반려 지문 검사 전에 알 수 없거나 비활성인 분야를 건너뛴다. `revoked`/`superseded`는 새 제안을 막지 않는다.
+- 제안기 구성은 `app/ontology_review/factory.py::build_proposers(settings)`가 맡는다(PR 3이 LLM 제안기를 여기에 추가).
+
+**알려진 한계 (12절 보강)**
+- 규칙 제안기는 분류 체계 키워드에 없는 컴포넌트(Redis, Kafka, F5, 3PAR, Cisco 등)에는 분야를 제안하지 못한다. 실제 시드 75개 중 28개만 분야가 제안된다. 이 공백을 메우는 것이 PR 3(LLM 제안기)의 목적이다.
+- 분류 체계 자체의 오탐(예: `Apache Kafka`→Middleware, `Docker`→Kubernetes)은 제안기가 그대로 물려받아 검수 큐에서 사람이 거른다.
