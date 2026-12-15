@@ -205,16 +205,21 @@ def run_rules(
     driver, rules: list[Rule], *, sample_limit: int = 20, timeout_s: float = 60.0
 ) -> list[RuleResult]:
     """규칙을 READ 세션으로 실행한다. 한 규칙이 실패해도 나머지는 계속 돈다
-    (실패는 RuleResult.error로 리포트에 남는다 — 조용히 삼키지 않는다)."""
+    (실패는 RuleResult.error로 리포트에 남는다 — 조용히 삼키지 않는다).
+
+    세션은 규칙마다 새로 연다: 실패한 쿼리나 끊어진 연결이 다음 규칙을 오염시키지
+    않고, 세션 열기/닫기 예외도 그 규칙의 error로만 기록된다. 참고로 라우팅
+    (neo4j://) 클러스터의 READ 세션은 팔로워로 갈 수 있어 read_generation이
+    writer보다 뒤처질 수 있다."""
     for rule in rules:  # 하나라도 쓰기 구문이면 아무것도 실행하기 전에 중단한다
         assert_read_only(rule.count_query)
         assert_read_only(rule.sample_query)
 
     results: list[RuleResult] = []
-    with driver.session(default_access_mode="READ") as session:
-        for rule in rules:
-            params = {**rule.params, "limit": sample_limit}
-            try:
+    for rule in rules:
+        params = {**rule.params, "limit": sample_limit}
+        try:
+            with driver.session(default_access_mode="READ") as session:
                 row = session.run(_wrap(rule.count_query, timeout_s), params).single()
                 count = int(row["c"]) if row is not None else 0
                 samples: list[dict[str, Any]] = []
@@ -223,11 +228,11 @@ def run_rules(
                         rec.data()
                         for rec in session.run(_wrap(rule.sample_query, timeout_s), params)
                     ]
-                results.append(RuleResult(rule.id, rule.severity, count, samples))
-            except Exception as exc:  # noqa: BLE001 — 규칙 단위 격리, error 필드로 표면화
-                results.append(
-                    RuleResult(rule.id, rule.severity, 0, [], error=f"{type(exc).__name__}: {exc}")
-                )
+            results.append(RuleResult(rule.id, rule.severity, count, samples))
+        except Exception as exc:  # noqa: BLE001 — 규칙 단위 격리, error 필드로 표면화
+            results.append(
+                RuleResult(rule.id, rule.severity, 0, [], error=f"{type(exc).__name__}: {exc}")
+            )
     return results
 
 

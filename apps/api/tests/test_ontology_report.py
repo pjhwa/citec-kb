@@ -78,3 +78,22 @@ def test_render_markdown_clean_report_says_none():
         checked_at="t"))
     assert "(0개)" in md and "없음" in md
     assert "### OK" not in md
+
+
+def test_build_report_passes_schema_version_and_all_samples_through():
+    rows = [{"n": 1}, {"n": 2}, {"n": 3}]
+    report = build_report(
+        [RuleResult("R", "warn", 3, rows)], schema_version=7, graph_generation=None,
+        checked_at="t")
+    assert report["schema_version"] == 7
+    assert report["rules"][0]["samples"] == rows
+
+
+def test_render_markdown_heading_table_order_and_trailing_newline():
+    report = build_report(_results(), schema_version=1, graph_generation=None,
+                          checked_at="t")
+    md = render_markdown(report)
+    assert "### DOMAIN_RANGE:HAS_COMPONENT — warn — 5건" in md
+    assert md.index("| error |") < md.index("| warn |") < md.index("| info |")
+    assert md.endswith("\n") and not md.endswith("\n\n")
+    assert "- {'src': 'doc-1', 'dst': 'comp-1'}" in md

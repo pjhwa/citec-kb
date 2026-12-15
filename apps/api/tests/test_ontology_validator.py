@@ -222,16 +222,20 @@ class _Result:
 
 
 class _Session:
-    def __init__(self, driver):
+    def __init__(self, driver, index=0):
         self._driver = driver
+        self._index = index
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
+        if self._index in self._driver.fail_exit_on:
+            raise ConnectionError("session close failed")
         return False
 
     def run(self, query, params=None, **kwargs):
+        self._driver.raw.append(query)
         text = getattr(query, "text", query)
         self._driver.queries.append(text)
         self._driver.params.append(dict(params or {}))
@@ -244,10 +248,12 @@ class _FakeDriver:
         self.queries = []
         self.params = []
         self.access_modes = []
+        self.raw = []
+        self.fail_exit_on = set()  # 0부터 센 세션 순번
 
     def session(self, **kwargs):
         self.access_modes.append(kwargs.get("default_access_mode"))
-        return _Session(self)
+        return _Session(self, len(self.access_modes) - 1)
 
 
 def test_run_rules_fetches_samples_only_when_count_positive(rules):
@@ -260,13 +266,15 @@ def test_run_rules_fetches_samples_only_when_count_positive(rules):
         if text in counts:
             return [{"c": counts[text]}]
         assert text == target.sample_query
-        return [{"src": "a", "dst": "b"}]
+        return [{"src": "a", "dst": "b"}, {"src": "c", "dst": "d"}, {"src": "e", "dst": "f"}]
 
     driver = _FakeDriver(responder)
     results = {r.id: r for r in run_rules(driver, rules, sample_limit=5)}
 
     assert results["DOMAIN_RANGE:HAS_COMPONENT"].count == 3
-    assert results["DOMAIN_RANGE:HAS_COMPONENT"].samples == [{"src": "a", "dst": "b"}]
+    assert results["DOMAIN_RANGE:HAS_COMPONENT"].samples == [
+        {"src": "a", "dst": "b"}, {"src": "c", "dst": "d"}, {"src": "e", "dst": "f"},
+    ]
     assert results["DOMAIN_RANGE:HAS_COMPONENT"].severity == target.severity
     assert results["UNDECLARED_LABEL"].count == 0
     assert results["UNDECLARED_LABEL"].samples == []
@@ -275,7 +283,7 @@ def test_run_rules_fetches_samples_only_when_count_positive(rules):
     assert len(driver.queries) == len(rules) + 1
     assert driver.queries.count(target.sample_query) == 1
     assert [q for q in driver.queries if q in sample_queries] == [target.sample_query]
-    assert driver.access_modes == ["READ"]  # 세션 하나, READ 모드
+    assert driver.access_modes == ["READ"] * len(rules)  # 규칙마다 READ 세션 하나
 
 
 def test_run_rules_passes_limit_and_rule_params(rules, schema):
@@ -294,6 +302,51 @@ def test_run_rules_passes_limit_and_rule_params(rules, schema):
     dr = by["DOMAIN_RANGE:HAS_COMPONENT"]
     assert seen[dr.sample_query]["from_labels"] == dr.params["from_labels"]
     assert seen[dr.sample_query]["to_labels"] == dr.params["to_labels"]
+
+
+def test_run_rules_default_sample_limit_is_20(rules):
+    driver = _FakeDriver(lambda text, params: [{"c": 1}])
+    run_rules(driver, rules)
+    assert driver.params and all(p["limit"] == 20 for p in driver.params)
+
+
+def test_run_rules_count_query_without_row_means_zero(rules):
+    driver = _FakeDriver(lambda text, params: [])
+    results = run_rules(driver, rules)
+    assert all(r.count == 0 and r.error is None and r.samples == [] for r in results)
+    assert len(driver.queries) == len(rules)
+
+
+def test_run_rules_session_close_failure_is_isolated_per_rule(rules):
+    driver = _FakeDriver(lambda text, params: [{"c": 0}])
+    driver.fail_exit_on = {2}
+    out = run_rules(driver, rules)
+    assert [r.id for r in out] == [r.id for r in rules]
+    assert out[2].error == "ConnectionError: session close failed"
+    assert out[2].count == 0 and out[2].severity == rules[2].severity
+    assert all(r.error is None for i, r in enumerate(out) if i != 2)
+    assert driver.access_modes == ["READ"] * len(rules)
+
+
+def test_run_rules_wraps_every_query_with_server_side_timeout(rules, monkeypatch):
+    import sys
+    import types
+
+    class FakeQuery:
+        def __init__(self, text, timeout=None):
+            self.text, self.timeout = text, timeout
+
+    fake = types.ModuleType("neo4j")
+    fake.Query = FakeQuery
+    monkeypatch.setitem(sys.modules, "neo4j", fake)
+    target = _by_id(rules)["C-REL-TAG"]
+
+    driver = _FakeDriver(lambda text, params: (
+        [{"c": 2}] if "AS c" in text else [{"x": 1}]))
+    run_rules(driver, [target], timeout_s=7.5)
+    assert len(driver.raw) == 2
+    assert all(isinstance(q, FakeQuery) and q.timeout == 7.5 for q in driver.raw)
+    assert [q.text for q in driver.raw] == [target.count_query, target.sample_query]
 
 
 def test_run_rules_zero_sample_limit_runs_no_sample_query(rules):
@@ -318,6 +371,7 @@ def test_run_rules_isolates_a_failing_rule(rules):
     assert results["GHOST_NODE"].error == "RuntimeError: boom"
     assert results["GHOST_NODE"].count == 0
     assert results["GHOST_NODE"].samples == []
+    assert results["GHOST_NODE"].severity == bad.severity
     assert results["UNDECLARED_REL"].error is None
     assert len(driver.queries) == len(rules)  # 실패 뒤에도 나머지가 모두 실행됐다
 
@@ -342,7 +396,7 @@ def test_run_rules_refuses_a_write_query_before_running_anything(rules):
     with pytest.raises(ValueError, match="write keyword"):
         run_rules(driver, [*rules, bad])  # 유효한 규칙이 앞에 있어도 아무것도 실행 안 함
     assert driver.queries == []
-    assert driver.access_modes == []
+    assert driver.access_modes == []  # 세션도 열리지 않았다
 
     bad_sample = Rule(id="BAD2", severity="warn", count_query="MATCH (n) RETURN count(n) AS c",
                       sample_query="MATCH (n) SET n.a = 1 RETURN n LIMIT $limit")
