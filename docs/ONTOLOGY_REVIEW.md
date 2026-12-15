@@ -197,9 +197,11 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 ## 운영 적용 절차 (최종)
 
 모든 단계는 **앞 단계가 정상임을 확인한 뒤** 넘어간다. 1단계(배포)까지는 기능이 꺼져 있어 운영 동작이 바뀌지 않는다.
-이 절차의 컨테이너 안 실행(`docker compose exec … python -m app.ontology_review.cli …`)은 개발 서버 컨테이너에서
-같은 형태로 검증했다. 개발/운영 Neo4j에 대한 `project`(쓰기)는 한 번도 실행하지 않았다(스크래치 Neo4j에서만 검증).
-LLM 경로도 실제 호출은 한 번도 하지 않았다(가짜 클라이언트로만 검증).
+**무엇이 어디서 검증되었는지:** 개발 서버 api 컨테이너에서는 `python -m app.ontology_review.cli`의 import와 `--help`(`/app`에서 실행),
+그리고 감사 스크립트 실행만 확인했다(개발 DB에는 아직 이 기능의 마이그레이션이 적용되지 않았다). DB를 쓰는 하위 명령
+(`experts`/`generate`/`project`)과 화면·API 동작은 스크래치 Postgres·Neo4j에서 검증했고, **개발/운영 Postgres·Neo4j에서는 한 번도 실행하지 않았다.**
+특히 `project`(그래프 쓰기)는 스크래치 Neo4j에서만 실행했다. LLM 경로도 실제 호출은 한 번도 하지 않았다(가짜 클라이언트로만 검증).
+따라서 첫 적용은 반드시 개발 서버에서 이 절차 전체를 먼저 한 번 수행한 뒤 운영에 적용한다.
 
 ### 0. 사전 확인
 
