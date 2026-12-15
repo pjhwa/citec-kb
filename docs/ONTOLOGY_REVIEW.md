@@ -1,7 +1,7 @@
 # 온톨로지 분야별 전문가 확정 (Ontology expert review)
 
 설계: `docs/superpowers/specs/2026-12-15-ontology-expert-review-design.md`, 계획: `docs/superpowers/plans/2026-12-15-ontology-expert-review.md`.
-이 문서는 PR 1(핵심: 모델·서비스·API·규칙 제안기·CLI)과 PR 2(화면)까지 반영한다. 이후 PR이 갱신한다.
+이 문서는 PR 1(핵심: 모델·서비스·API·규칙 제안기·CLI), PR 2(화면), PR 5(사람 제안 입력 폼·필터·컴포넌트 검색·바로잡기)까지 반영한다. 이후 PR이 갱신한다.
 
 ## 개요
 
@@ -48,7 +48,8 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | 메서드·경로 | 권한 | 설명 |
 |---|---|---|
 | `GET /domains` | 공개 | 분야 목록 `[{key,label,sort_order,active}]` |
-| `GET /proposals` | 공개 | 쿼리 `domain`, `status`, `kind`, `sort=recent\|mentions`, `limit`(1..500, 기본 50), `offset`. 응답 `{items,total,limit,offset}` |
+| `GET /proposals` | 공개 | 쿼리 `domain`, `status`, `kind`, `proposer_kind`(rule\|llm\|human, 그 외 400), `q`(subject 부분 일치, 대소문자 무시, 128자 이하, `%`·`_`·`\`는 문자 그대로, NUL·제어문자는 400), `sort=recent\|mentions`, `limit`(1..500, 기본 50), `offset`. 필터는 AND로 결합. 응답 `{items,total,limit,offset}` |
+| `GET /components?q=&limit=` | 공개 | 새 제안 폼의 자동완성용 컴포넌트 검색. `lexicon_terms.canonical` 부분 일치(대소문자 무시, `%`·`_`·`\`는 문자 그대로, 바인딩 파라미터), `limit` 1..50(기본 20; 범위 밖·정수 아님은 **400**), 비어 있는 `q`는 알파벳 순 앞 `limit`개. 정렬은 "q로 **시작**하는 이름 먼저, 그다음 이름순(바이너리 비교)"으로 결정적. 응답 `[{canonical, variants(앞 5개)}]`. NFD로 입력한 한글도 NFC로 정규화해 찾는다 |
 | `GET /proposals/{id}` | 공개 | 제안 + 근거 + 판정 이력(`verdicts`) |
 | `GET /proposals/{id}/context` | 공개 | 쿼리 `limit`(1..5, 기본 3; 범위 밖이면 400). 제안의 subject(정규 이름 + 변형어 최대 7개)가 언급된 활성 문서 최대 `limit`건 `[{document_id, external_id, title, source_type, source_uri, snippet}]`. `doc_mentions`와 같은 `chunks.tsv` 구문 일치(앞 1000개 청크 상한), 문서는 중복 없이 청크 id 순. `snippet`은 300자 이하 **일반 텍스트**(화면이 이스케이프). `external_id`는 문서 링크(`doc.html?eid=&st=`)용 |
 | `GET /confirmed` | 공개 | 현재 확정 상태 `[{kind,subject,value,domain_key,proposal_id}]` (`value`는 수정 확정이면 최종 값) |
@@ -56,7 +57,8 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | `GET /proposals/{id}/nonce` | 해당 분야 담당자 | 단회 nonce 발급 `{nonce,expires_at,ttl_seconds}`. 인증 꺼짐이면 쿼리 `decided_by` 필수 |
 | `POST /proposals/{id}/verdict` | 해당 분야 담당자 | 본문 `verdict`(confirm\|reject\|modify), `nonce`, `decided_by`(인증 꺼짐일 때만 의미), `final_value`(modify), `rationale`(reject/modify 필수) |
 | `POST /proposals/{id}/revoke` | 해당 분야 담당자 | 본문 `nonce`, `rationale`(필수), `decided_by`. 확정된 제안만 |
-| `POST /proposals` | author+ | 사람 제안(분야 이관용): `kind, subject, value, domain_key, rationale[, proposed_by]`. `proposed_by`는 **인증이 꺼져 있을 때만** 쓰이고, 켜져 있으면 항상 인증된 이름이다 |
+| `POST /proposals` | author+ | 사람 제안: `kind, subject, value, domain_key, rationale[, proposed_by]`. `proposed_by`는 **인증이 꺼져 있을 때만** 쓰이고, 켜져 있으면 항상 인증된 이름이다. **PR 5부터 검증이 엄격하다**(아래 "사람 제안 검증") |
+| `POST /proposals/{id}/correct` | 기존 제안의 분야 담당자 | **바로잡기**: 틀린 제안을 반려/철회하면서 올바른 값의 교체 제안을 한 번에 올린다. 본문 `nonce`, `rationale`(필수), `new_value`, `new_domain_key`, `decided_by`(인증 꺼짐일 때만). nonce는 기존 `GET /proposals/{id}/nonce`(기존 제안 대상)로 받는다. 응답 `{old, replacement, verdict}` |
 | `GET /experts/mine` | 인증된 누구나 | 내 담당 분야 `[{domain_key, principal_name}]`(활성 명단 행만, 이름은 `normalize_name`으로 대조, 남의 행은 절대 반환하지 않음). 인증 켜짐: 토큰의 `principal.name`을 쓰고 `name` 쿼리는 무시(익명이면 401). 인증 꺼짐: 쿼리 `name` 필수(자기 신고, 비면 400). 화면의 ★·기본 탭이 이것을 쓴다 |
 | `GET /experts` | admin | 담당자 명단 (`domain`, `include_inactive`) |
 | `POST /experts` | admin | `{domain_key, principal_name}` 등록(비활성이면 재활성) |
@@ -64,6 +66,28 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | `POST /generate?dry_run=&llm=&retry_llm=` | admin | 제안기 실행. `dry_run=true`는 저장 없이 같은 보고서만 반환(**LLM을 호출하지 않는다**). `llm=false`는 이번 실행만 규칙 전용(생략·`true`는 `ONTOLOGY_LLM_ENABLED`를 따른다). `retry_llm=true`는 이미 물어본 컴포넌트도 다시 묻는다. LLM 제안기가 구성된 경우에만 응답에 `llm` 객체가 추가된다 |
 
 `/proposals/{id}/context`의 `limit`: 정수가 아니면(`abc`) **422**(pydantic, `detail`은 목록), 정수지만 1..5 밖이거나 bool이면 **400**(서비스 검증, `detail`은 문자열). 본문·쿼리의 형식 위반은 422, 서비스가 값을 검증해 거부하면 400이다.
+
+### 사람 제안 검증 (PR 5, 동작 변경)
+
+`POST /proposals`(와 `correct`의 교체 제안)는 다음을 서버에서 검증하고 어기면 **400**과 한국어 메시지를 돌려준다. 이전에는 임의 문자열이 그대로 큐에 들어갔다.
+
+- `subject`는 `lexicon_terms.canonical`에 **정확히** 있어야 한다(대소문자 구분; NFD 입력은 NFC로 맞춰 사전의 철자로 저장).
+- `component_broader`의 `value`(상위)도 `lexicon_terms`에 있어야 하고 `subject`와 달라야 한다.
+- `component_domain`은 `value == domain_key`, `domain_key`는 **활성** 분야여야 한다.
+- 같은 `(kind, subject, value)`의 열린(`proposed`·`confirmed`) 제안이 있으면 409.
+- 이미 운영 DB에 들어 있는 사전 밖 이름의 제안은 그대로 남는다(이 검증은 새로 만드는 제안에만 적용). 테스트에서 사람 제안을 임의 이름으로 만들던 곳은 `lexicon_terms`를 먼저 시드하도록 고쳤다.
+
+### 바로잡기 (`POST /proposals/{id}/correct`)
+
+전문가가 오분류를 발견했을 때 "반려(또는 철회) + 새 제안"을 두 번 하지 않고 한 번에 한다.
+
+- **권한:** 기존(OLD) 제안의 분야 담당자만. `senior`+ 역할, 해당 분야 명단, 인증 꺼짐이면 `decided_by` 필수 — 판정·철회와 같은 `authorize_domain_action` 흐름이고 nonce와 판정은 같은 행위자 이름에 묶인다(관리자 대행도 `ONTOLOGY_ADMIN_OVERRIDE`가 켜져 있을 때만).
+- **한 트랜잭션:** (1) nonce 소비, (2) 기존 제안이 `proposed`면 `reject`, `confirmed`면 `revoke`(판정 행 추가, 사유 = 본문 `rationale`), (3) 교체 제안 생성. 하나라도 실패하면 전부 롤백된다(nonce도 소모되지 않는다 — 같은 nonce로 다시 시도할 수 있다).
+- **교체 제안:** `proposer_kind=human`, 상태 `proposed`, `domain_key = new_domain_key`, `proposer_detail = {"by": 행위자, "corrects": 기존 id}`, `evidence = {"corrects": 기존 id, "correction_reason": 사유}`. **자동 확정은 없다.** 교체 제안은 `new_domain_key` 분야 담당자만 확정한다(다른 분야로 이관하면 기존 분야 전문가는 그 제안의 nonce조차 받지 못한다 → 403).
+- **허용 값:** `component_domain`은 `new_value == new_domain_key`(활성 분야). `component_broader`는 `new_value`가 `lexicon_terms`에 있고 subject와 다르며 `new_domain_key`가 활성 분야(같은 분야 안의 상위 교체뿐 아니라 다른 분야로 이관도 가능). 상위 교체가 사이클을 만들 수 있는 경우는 확정 시점의 기존 사이클 검사가 거른다.
+- **오류:** 400 입력·사전에 없는 컴포넌트·비활성/없는 분야·사유 누락, 403 nonce 불량/만료/타인 것/비담당자, 404 없는 제안, 409 기존 제안이 이미 닫힘(rejected·revoked·superseded) 또는 교체 제안이 다른 열린 제안과 중복(**기존 제안은 그대로**), 422 교체 값이 기존 값과 같음(수정 확정이었다면 최종 값 기준).
+- **그래프:** 확정 제안을 바로잡으면 기존은 `revoked`가 되어 확정 상태(`GET /confirmed`)에서 빠진다. 교체 제안이 확정되기 전까지 그 컴포넌트의 분야/상위는 비어 있다(투영 규칙은 변경 없음, 기존 철회와 동일).
+- **같은 값을 이전에 반려한 적이 있어도** 교체 제안은 만들 수 있다(사람이 명시적으로 요청한 것이므로 생성기의 "반려한 지문은 다시 제안하지 않는다" 규칙을 적용하지 않는다).
 
 오류: 400 서비스 검증(빈/NUL/제어문자/너무 긴 값, 필수 누락, 잘못된 쿼리 값), 401 인증 필요,
 403 담당자 아님·담당자 미등록 분야·nonce 불량·역할 부족, 404 없음(또는 기능 꺼짐),
@@ -143,7 +167,10 @@ Domain 노드는 남겨도 된다. 이후 `project`를 다시 실행하면 확�
   - **확정 / 반려 / 수정**: 카드 안 인라인 입력(브라우저 대화상자 없음). 반려·수정·철회는 사유 필수, 수정은 `component_broader`에서만이며 같은 분야에서 제안 중·확정된 컴포넌트 중 자신과 원래 값을 뺀 후보를 고른다. `Enter` 제출(한글 입력 중 제외), `Esc` 취소.
   - 흐름: `GET /proposals/{id}/nonce?decided_by=` → `POST …/verdict`. 인증이 꺼져 있으면 "내 이름"이 필수(자기 신고, `localStorage` `citec_decider`에 저장 — `decision.html`과 공유)이고 nonce와 판정에 **같은 이름**을 보낸다. 인증이 켜져 있으면 이름 입력이 숨겨지고 서버가 토큰의 name을 쓴다.
   - 오류: 403(비담당자 / 담당자 미등록 / nonce 만료) · 409(이미 판정됨 → 목록 새로고침) · 422(사이클 등) · 400 · pydantic 목록 `detail`을 한국어로 보여 준다. 정확히 `ontology review disabled`(404)이면 "기능이 꺼져 있습니다(ONTOLOGY_REVIEW_ENABLED)" 패널만 보인다.
-  - **확정됨**: 분야의 확정 목록. 펼치면 판정 이력(판정자, `자기 신고`(auth_via=anonymous), `관리자 대행`, 사유)과 근거 문서. 이 확정이 대체한 이전 상위(`superseded_by`가 이 제안을 가리키는 제안)를 표시하고, **철회**(사유 필수)는 "대체된 이전 상위는 복원되지 않는다"는 안내를 띄운다.
+  - **필터(PR 5):** 목록 위의 "종류"(전체/분야 소속/상위 컴포넌트), "제안자"(전체/규칙/LLM/사람), "컴포넌트 이름"(부분 일치 검색, 입력 후 0.3초 뒤 적용·Enter 즉시·Esc로 지움) — 분야 탭과 "검수 대기/확정됨" 보기와 함께 적용된다. 필터는 화면 메모리에만 있고(새로고침하면 초기화) 탭의 대기 건수 배지는 필터와 무관하다. 필터가 켜져 있으면 요약에 표시되고 "필터 해제" 버튼이 나온다.
+  - **새 제안(PR 5):** "+ 새 제안" 버튼 → 종류 선택 → 컴포넌트 검색(이름 일부를 치면 0.25초 뒤 목록이 뜬다; ↑/↓ + Enter 또는 클릭으로 **목록에서 골라야** 한다. 사전에 없는 이름은 제안할 수 없다) → 값(분야 소속이면 분야 선택, 상위 컴포넌트면 상위 컴포넌트 검색·선택과 "검수 분야" 선택) → 사유(필수) → "제안 등록". 성공하면 어느 분야 담당자의 대기열로 갔는지 알려 준다. 제안자가 확정을 대신하지 않는다. 인증이 꺼져 있으면 "내 이름"이 제안자로 기록되고, 켜져 있으면 토큰 이름이다. 오류(400 사전에 없음·잘못된 값, 403 author 미만 역할, 409 같은 제안이 이미 있음)는 한국어로 표시된다.
+  - **바로잡기(PR 5):** 대기·확정됨 모든 카드의 "바로잡기" 버튼. 분야 카드는 올바른 분야를 고르고, 상위 카드는 올바른 상위 컴포넌트를 검색해 고른다(다른 분야로 옮길 때는 "검수 분야"도 바꾼다). 사유 필수. 실행하면 기존 카드는 목록에서 사라지고(대기였으면 반려, 확정이었으면 철회) 토스트가 교체 제안이 어느 분야 담당 전문가에게 갔는지 알려 준다. 교체 제안은 해당 분야 전문가가 따로 확정해야 한다. 교체 제안 카드에는 "교정: 기존 제안 대체" 배지가 붙고, 펼치면 교정 이력(기존 제안의 값·상태·누가 어떻게 처리했는지)과 교정 사유를 보여 준다. 같은 교체 제안이 이미 열려 있으면 409로 알려 주고 기존 제안은 그대로다.
+- **확정됨**: 분야의 확정 목록. 펼치면 판정 이력(판정자, `자기 신고`(auth_via=anonymous), `관리자 대행`, 사유)과 근거 문서. 이 확정이 대체한 이전 상위(`superseded_by`가 이 제안을 가리키는 제안)를 표시하고, **철회**(사유 필수)는 "대체된 이전 상위는 복원되지 않는다"는 안내를 띄운다.
 - **`/admin.html` › 지식 관리 › "온톨로지 확정" 탭(관리자)** — 분야별 상태 건수·담당자 수(담당자 없는 분야는 빨간 경고), 담당자 명단(추가 / 비활성화는 두 번 눌러 확인 / 비활성 포함 보기), 제안 생성("미리보기(dry-run)"와 "생성", 보고서 표시). 기능이 꺼져 있으면 안내 문구를 보인다.
 - 화면 코드는 DOM API(`textContent`)와 `esc()`만 사용한다. 컴포넌트·문서 제목·사유 등 모든 값은 텍스트로 렌더링된다.
 
@@ -192,7 +219,8 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 - `AUTH_MODE` 값 `false`/`0`을 `app/auth/deps.py`의 역할 게이트는 "꺼짐"으로 보지만 `principal.py`와 `authz`는 그렇게 보지 않는다(기존 인증 계층의 불일치). 이 값으로는 운영하지 말고 `off` 또는 켜진 모드를 쓴다. 이 기능에서 판정 경로(nonce/verdict/revoke)는 이 경우에도 닫힌 쪽으로 실패한다.
 - 담당자가 없는 분야로 라우팅된 제안은 판정할 수 없고 `GET /metrics`의 `domains_without_experts`에서 보이며, 화면은 경고를 띄우고 그 분야의 판정 버튼을 끈다.
 - 규칙 제안기(키워드 규칙 + 이름 포함 관계)가 기본이고 LLM 제안기는 선택이다. 정밀도는 키워드 품질에 달려 있어 전문가 반려가 정상 흐름이다.
-- `modify`는 `component_broader`만, 분야 변경은 불가(반려 + 새 사람 제안).
+- `modify`는 `component_broader`만, 분야 변경은 불가(반려 + 새 사람 제안 — PR 5부터 "바로잡기"가 이를 한 번에 한다).
+- 바로잡기는 기존 제안의 분야 담당자만 실행할 수 있다. 교체 제안의 분야(다른 분야로 이관 시)에 담당자가 없으면 교체 제안은 만들어지지만 그 분야 담당자가 등록되기 전에는 확정할 수 없다(`domains_without_experts`에 보임).
 
 ## 운영 적용 절차 (최종)
 

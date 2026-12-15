@@ -29,6 +29,7 @@ def clean():
             s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
             s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
             s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
+            s.execute(text("DELETE FROM lexicon_terms WHERE canonical = 'ZAuthz Oracle'"))
 
     _c()
     yield
@@ -84,7 +85,9 @@ def test_resolved_actor_name_works_for_nonce_and_verdict_round_trip():
     """The ActorDecision name is accepted by both issue_nonce and record_verdict (the service binds them)."""
 
     svc.add_expert("Database", "Hong Gildong", "root")
-    p = svc.create_human_proposal("component_domain", "Oracle", "Database", "Database", "why", "kim")
+    with session_scope() as s:
+        s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES ('ZAuthz Oracle', '{}') ON CONFLICT DO NOTHING"))
+    p = svc.create_human_proposal("component_domain", "ZAuthz Oracle", "Database", "Database", "why", "kim")
     actor = _auth("off", "Database", "  hong gildong  ")
     n = svc.issue_nonce(p["id"], actor.name)["nonce"]
     out = svc.record_verdict(p["id"], "confirm", decided_by=actor.name, auth_via=actor.auth_via, nonce=n,

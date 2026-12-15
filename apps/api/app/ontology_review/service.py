@@ -51,6 +51,11 @@ _MAX_DOMAIN = 64
 _MAX_PRINCIPAL = 128  # principal_name / decided_by / added_by / proposed_by / actor
 _MAX_AUTH_VIA = 16
 _MAX_RATIONALE = 4000
+_MAX_QUERY = 128  # `q` of GET /components and GET /proposals
+_COMPONENTS_DEFAULT_LIMIT = 20
+_COMPONENTS_MAX_LIMIT = 50
+_COMPONENT_VARIANTS_SHOWN = 5
+PROPOSER_KINDS = ("rule", "llm", "human")
 
 # verdict -> (allowed source statuses, resulting status). `superseded` is never reached by a verdict:
 # it is applied by the service to the previous confirmed parent of the same subject (component_broader).
@@ -167,7 +172,46 @@ def _expert_dict(e: OntologyExpert) -> dict[str, Any]:
     }
 
 
+def _like_escape(v: str) -> str:
+    """Escape LIKE metacharacters (escape char is a backslash) so user text is always a literal."""
+    return v.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _like_contains(v: str) -> str:
+    return "%" + _like_escape(v) + "%"
+
+
 # ---------------------------------------------------------------- reads
+
+@_guard
+def search_components(q: Optional[str] = None, limit: Any = _COMPONENTS_DEFAULT_LIMIT) -> list[dict[str, Any]]:
+    """lexicon_terms.canonical substring search (case-insensitive, wildcards escaped, bound parameters).
+
+    Order: names that START with q first, then alphabetical (binary collation, so it is the same on every DB).
+    Empty/blank q -> the first `limit` names alphabetically. limit 1..50 (an int or a decimal string).
+    """
+    if isinstance(limit, bool) or not isinstance(limit, (int, str)):
+        raise OntologyError(400, f"limit must be an integer 1..{_COMPONENTS_MAX_LIMIT}")
+    if isinstance(limit, str):
+        if not (limit.isascii() and limit.isdigit() and len(limit) <= 6):
+            raise OntologyError(400, f"limit must be an integer 1..{_COMPONENTS_MAX_LIMIT}")
+        limit = int(limit)
+    if not 1 <= limit <= _COMPONENTS_MAX_LIMIT:
+        raise OntologyError(400, f"limit must be an integer 1..{_COMPONENTS_MAX_LIMIT}")
+    q = _clean(q, "q", _MAX_QUERY)
+    if q:
+        q = unicodedata.normalize("NFC", q)
+    col = LexiconTerm.canonical
+    stmt = select(col, LexiconTerm.variants)
+    order = []
+    if q:
+        stmt = stmt.where(col.ilike(_like_contains(q), escape="\\"))
+        order.append(case((col.ilike(_like_escape(q) + "%", escape="\\"), 0), else_=1))
+    order += [func.lower(col).collate("C"), col.collate("C")]
+    with session_scope() as s:
+        rows = s.execute(stmt.order_by(*order).limit(limit)).all()
+        return [{"canonical": r[0], "variants": [v for v in (r[1] or []) if isinstance(v, str)][:_COMPONENT_VARIANTS_SHOWN]}
+                for r in rows]
 
 @_guard
 def list_domains() -> list[dict[str, Any]]:
@@ -180,8 +224,12 @@ def list_domains() -> list[dict[str, Any]]:
 def list_proposals(
     domain: Optional[str] = None, status: Optional[str] = None, kind: Optional[str] = None,
     sort: str = "recent", limit: int = 50, offset: int = 0,
+    proposer_kind: Optional[str] = None, q: Optional[str] = None,
 ) -> dict[str, Any]:
     domain = _clean(domain, "domain", _MAX_DOMAIN)
+    if proposer_kind is not None and (not isinstance(proposer_kind, str) or proposer_kind not in PROPOSER_KINDS):
+        raise OntologyError(400, "unknown proposer_kind")
+    q = _clean(q, "q", _MAX_QUERY)
     if kind is not None and (not isinstance(kind, str) or kind not in KINDS):
         raise OntologyError(400, "unknown kind")
     if status is not None and (not isinstance(status, str) or status not in STATUSES):
@@ -199,6 +247,10 @@ def list_proposals(
         conds.append(OntologyProposal.status == status)
     if kind is not None:
         conds.append(OntologyProposal.kind == kind)
+    if proposer_kind is not None:
+        conds.append(OntologyProposal.proposer_kind == proposer_kind)
+    if q:
+        conds.append(OntologyProposal.subject.ilike(_like_contains(q), escape="\\"))
     mentions_txt = OntologyProposal.evidence["doc_mentions"].astext
     mentions = case((mentions_txt.op("~")(r"^\d{1,9}$"), cast(mentions_txt, Integer)), else_=0)
     if sort == "mentions":
@@ -459,10 +511,42 @@ def record_verdict(
 
 # ---------------------------------------------------------------- human proposal
 
+def _resolve_component(s, name: str, label: str) -> str:
+    """The lexicon_terms.canonical spelled exactly like `name` (an NFC-normalized spelling is accepted and resolved
+    to the stored one), or OntologyError(400): typos / free text must not enter the queue or the graph."""
+    for cand in dict.fromkeys((name, unicodedata.normalize("NFC", name))):
+        found = s.scalar(select(LexiconTerm.canonical).where(LexiconTerm.canonical == cand))
+        if found:
+            return found
+    shown = name if len(name) <= 60 else name[:60] + "..."
+    raise OntologyError(400, f"{label} {shown!r}은(는) 컴포넌트 사전(lexicon)에 없습니다. 컴포넌트 검색에서 목록의 이름을 골라 주세요.")
+
+
+def _active_domain(s, domain_key: str) -> OntologyDomain:
+    dom = s.get(OntologyDomain, domain_key)
+    if not dom or not dom.active:
+        raise OntologyError(400, f"unknown or inactive domain {domain_key!r}")
+    return dom
+
+
+def _open_duplicate_exists(s, kind: str, subject: str, value: str, *, excluding: Optional[str] = None) -> bool:
+    q = select(OntologyProposal.id).where(
+        OntologyProposal.kind == kind, OntologyProposal.subject == subject, OntologyProposal.value == value,
+        OntologyProposal.status.in_(("proposed", "confirmed")))
+    if excluding:
+        q = q.where(OntologyProposal.id != excluding)
+    return s.scalar(q.limit(1)) is not None
+
+
+_DUP_MSG = "an open proposal for the same (kind, subject, value) already exists"
+
+
 @_guard
 def create_human_proposal(
     kind: str, subject: str, value: str, domain_key: str, rationale: str, proposed_by: str,
 ) -> dict[str, Any]:
+    """A person's proposal. Since PR 5 (spec 14.1) `subject` must be a lexicon_terms.canonical, a broader `value`
+    too, and the domain must be active: otherwise 400 (typos never reach the queue or the graph)."""
     if not isinstance(kind, str) or kind not in KINDS:
         raise OntologyError(400, "unknown kind")
     subject, value = _clean(subject, "subject", _MAX_NAME), _clean(value, "value", _MAX_NAME)
@@ -481,14 +565,14 @@ def create_human_proposal(
         raise OntologyError(400, "a component cannot be its own broader")
     evidence = {"rationale": rationale, "proposed_by": proposed_by}
     with session_scope() as s:
-        dom = s.get(OntologyDomain, domain_key)
-        if not dom or not dom.active:
-            raise OntologyError(400, f"unknown or inactive domain {domain_key!r}")
-        exists = s.scalar(select(OntologyProposal.id).where(
-            OntologyProposal.kind == kind, OntologyProposal.subject == subject, OntologyProposal.value == value,
-            OntologyProposal.status.in_(("proposed", "confirmed"))))
-        if exists:
-            raise OntologyError(409, "an open proposal for the same (kind, subject, value) already exists")
+        _active_domain(s, domain_key)
+        subject = _resolve_component(s, subject, "컴포넌트")
+        if kind == "component_broader":
+            value = _resolve_component(s, value, "상위 컴포넌트")
+            if value == subject:
+                raise OntologyError(400, "a component cannot be its own broader")
+        if _open_duplicate_exists(s, kind, subject, value):
+            raise OntologyError(409, _DUP_MSG)
         p = OntologyProposal(
             kind=kind, subject=subject, value=value, domain_key=domain_key, proposer_kind="human",
             proposer_detail={"proposed_by": proposed_by}, evidence=evidence,
@@ -497,8 +581,90 @@ def create_human_proposal(
         try:
             s.flush()
         except IntegrityError as e:  # lost a race against the partial unique index
-            raise OntologyError(409, "an open proposal for the same (kind, subject, value) already exists") from e
+            raise OntologyError(409, _DUP_MSG) from e
         return _proposal_dict(p)
+
+
+# ---------------------------------------------------------------- correct (spec 14.2)
+
+@_guard
+def correct_proposal(
+    proposal_id: str, *, new_value: str, new_domain_key: str, rationale: Optional[str], decided_by: str,
+    auth_via: str, nonce: Optional[str], acted_as_admin: bool = False,
+) -> dict[str, Any]:
+    """Close a wrong proposal (reject if proposed, revoke if confirmed) and file the right one, in ONE transaction.
+
+    The nonce, the actor and the roster check belong to the OLD proposal's domain (the caller resolves the actor
+    with authorize_domain_action on that domain and passes ActorDecision.name as `decided_by`). The replacement is a
+    human proposal in status `proposed`, routed to `new_domain_key`: it is never confirmed here, and an expert of
+    the old domain cannot confirm it unless he is also an expert of the new one.
+
+    Errors (the whole transaction is rolled back on any of them, including the nonce consumption):
+    400 input / unknown component or inactive domain, 403 nonce, 404, 409 old proposal closed or the replacement
+    duplicates another open proposal, 422 replacement equals the old (effective) value.
+    """
+    proposal_id = _ident(proposal_id, "proposal_id")
+    decided_by = _clean(decided_by, "decided_by", _MAX_PRINCIPAL) or ""
+    auth_via = _clean(auth_via, "auth_via", _MAX_AUTH_VIA) or ""
+    if nonce is not None:
+        nonce = _clean(nonce, "nonce", _MAX_ID)
+    if not decided_by:
+        raise OntologyError(400, "decided_by is required")
+    if not auth_via:
+        raise OntologyError(400, "auth_via is required")
+    rationale = _clean(rationale, "rationale", _MAX_RATIONALE, multiline=True)
+    new_value = _clean(new_value, "new_value", _MAX_NAME)
+    new_domain_key = _clean(new_domain_key, "new_domain_key", _MAX_DOMAIN)
+    if not rationale:
+        raise OntologyError(400, "rationale is required for a correction")
+    if not new_value or not new_domain_key:
+        raise OntologyError(400, "new_value and new_domain_key are required")
+
+    with session_scope() as s:
+        # Lock order = record_verdict's reject/revoke path: the old proposal's row lock. No confirm advisory lock is
+        # needed: nothing here confirms anything (a revoke only removes an edge, the replacement is merely proposed),
+        # so a concurrent confirm can neither close a cycle through us nor leave two confirmed parents.
+        p = s.get(OntologyProposal, proposal_id, with_for_update=True)
+        if not p:
+            raise OntologyError(404, "proposal not found")
+        if p.status not in ("proposed", "confirmed"):
+            raise OntologyError(409, f"proposal is {p.status}; it cannot be corrected")
+        verdict = "reject" if p.status == "proposed" else "revoke"
+        nonce_row = _consume_nonce(s, proposal_id, nonce, decided_by)
+
+        _active_domain(s, new_domain_key)
+        if p.kind == "component_domain":
+            if new_value != new_domain_key:
+                raise OntologyError(400, "for component_domain, new_value must equal new_domain_key")
+        else:
+            new_value = _resolve_component(s, new_value, "상위 컴포넌트")
+            if new_value == p.subject:
+                raise OntologyError(400, "a component cannot be its own broader")
+        if new_value == (p.current_value or p.value):
+            raise OntologyError(422, "the replacement equals the current value; nothing to correct")
+        if _open_duplicate_exists(s, p.kind, p.subject, new_value, excluding=p.id):
+            raise OntologyError(409, _DUP_MSG)
+
+        v = OntologyVerdict(
+            proposal_id=p.id, verdict=verdict, rationale=rationale, decided_by=decided_by, auth_via=auth_via,
+            acted_as_admin=bool(acted_as_admin), nonce_id=nonce_row.id)
+        s.add(v)
+        p.status = _TRANSITIONS[verdict][1]
+        s.flush()  # frees p's open-proposal slot (unique index) before the replacement is inserted
+
+        evidence = {"corrects": p.id, "correction_reason": rationale}
+        # Deliberately NO check against previously rejected fingerprints: a person explicitly asked for this
+        # value (and the fingerprint contains `corrects`, so it never equals a generator's fingerprint anyway).
+        new = OntologyProposal(
+            kind=p.kind, subject=p.subject, value=new_value, domain_key=new_domain_key, proposer_kind="human",
+            proposer_detail={"by": decided_by, "corrects": p.id}, evidence=evidence,
+            fingerprint=fingerprint(p.kind, p.subject, new_value, evidence))
+        s.add(new)
+        try:
+            s.flush()
+        except IntegrityError as e:  # lost a race against the partial unique index
+            raise OntologyError(409, _DUP_MSG) from e
+        return {"old": _proposal_dict(p), "replacement": _proposal_dict(new), "verdict": _verdict_dict(v)}
 
 
 # ---------------------------------------------------------------- experts

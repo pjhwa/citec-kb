@@ -51,6 +51,14 @@ class RevokeIn(BaseModel):
     decided_by: Optional[str] = Field(default=None, max_length=128)
 
 
+class CorrectIn(BaseModel):
+    nonce: str = Field(..., min_length=1, max_length=64)
+    rationale: str = Field(..., min_length=1, max_length=4000)
+    new_value: str = Field(..., min_length=1, max_length=256)
+    new_domain_key: str = Field(..., min_length=1, max_length=64)
+    decided_by: Optional[str] = Field(default=None, max_length=128)  # only honoured when auth is off
+
+
 class ProposalIn(BaseModel):
     kind: Literal["component_domain", "component_broader"]
     subject: str = Field(..., min_length=1, max_length=256)
@@ -94,8 +102,16 @@ def get_domains() -> list[dict[str, Any]]:
 def get_proposals(
     domain: Optional[str] = None, status: Optional[str] = None, kind: Optional[str] = None,
     sort: str = "recent", limit: int = Query(50, ge=1, le=500), offset: int = Query(0, ge=0),
+    proposer_kind: Optional[str] = None, q: Optional[str] = None,
 ) -> dict[str, Any]:
-    return _call(svc.list_proposals, domain=domain, status=status, kind=kind, sort=sort, limit=limit, offset=offset)
+    return _call(svc.list_proposals, domain=domain, status=status, kind=kind, sort=sort, limit=limit, offset=offset,
+                 proposer_kind=proposer_kind, q=q)
+
+
+@router.get("/components")
+def get_components(q: Optional[str] = None, limit: str = "20") -> list[dict[str, Any]]:
+    """Lexicon name search for the proposal form (limit 1..50, bad input -> 400 from the service)."""
+    return _call(svc.search_components, q, limit)
 
 
 @router.get("/proposals/{proposal_id}")
@@ -141,6 +157,16 @@ def post_revoke(proposal_id: str, body: RevokeIn, principal: Principal = Depends
     actor = _actor(principal, _domain_of(proposal_id), body.decided_by)
     return _call(svc.record_verdict, proposal_id, "revoke", rationale=body.rationale, decided_by=actor.name,
                  auth_via=actor.auth_via, nonce=body.nonce, acted_as_admin=actor.acted_as_admin)
+
+
+@router.post("/proposals/{proposal_id}/correct")
+def post_correct(proposal_id: str, body: CorrectIn, principal: Principal = Depends(_SENIOR)) -> dict[str, Any]:
+    """Reject/revoke a wrong proposal and file the right one in one transaction. Authorized (and the nonce
+    bound) as an expert of the OLD proposal's domain; the replacement goes to `new_domain_key`'s experts."""
+    actor = _actor(principal, _domain_of(proposal_id), body.decided_by)
+    return _call(svc.correct_proposal, proposal_id, new_value=body.new_value, new_domain_key=body.new_domain_key,
+                 rationale=body.rationale, decided_by=actor.name, auth_via=actor.auth_via, nonce=body.nonce,
+                 acted_as_admin=actor.acted_as_admin)
 
 
 @router.post("/proposals")

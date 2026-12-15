@@ -37,3 +37,20 @@
 .o-more { text-align:center; margin:12px 0; }
 .o-more button { padding:8px 20px; border:1px solid var(--d-bd); background:var(--d-card); color:var(--d-text); border-radius:8px; cursor:pointer; font:inherit; }
 @media (max-width:600px) { .wrap { padding:14px 10px 60px; } .actions button { padding:9px 14px; } }
+/* 필터 · 새 제안 · 컴포넌트 검색(자동완성) · 바로잡기 */
+.o-filters label { display:inline-flex; align-items:center; gap:6px; }
+.o-filters input.txt { min-width:200px; }
+#newPanel { margin:6px 0 12px; }
+.o-bar button.chip { border:1px solid var(--d-bd); cursor:pointer; font:inherit; font-size:12.5px; color:var(--d-text); }
+.o-bar button.chip:focus-visible, #newPanel button:focus-visible, .pk-opt:focus-visible { outline:2px solid var(--d-pri); outline-offset:2px; }
+#btnNew { color:var(--d-pri); font-weight:700; }
+.actform select, .actform input.txt { max-width:100%; }
+.pk { position:relative; }
+.pk-in { width:100%; box-sizing:border-box; }
+.pk-in[data-picked="1"] { border-color:var(--d-ok); }
+.pk-list { list-style:none; margin:2px 0 0; padding:0; border:1px solid var(--d-bd); border-radius:8px; background:var(--d-card); max-height:220px; overflow:auto; }
+.pk-opt { padding:6px 10px; cursor:pointer; overflow-wrap:anywhere; }
+.pk-opt.on, .pk-opt:hover { background:color-mix(in srgb, var(--d-pri) 12%, var(--d-card)); }
+.pk-opt .pk-name { font-weight:600; }
+.pk-note { min-height:1.2em; margin-top:2px; }
+@media (max-width:600px) { .o-filters input.txt { min-width:0; width:100%; } .o-filters label { flex:1 1 140px; } }

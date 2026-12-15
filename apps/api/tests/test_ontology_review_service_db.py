@@ -495,6 +495,7 @@ def test_concurrent_conflicting_broader_confirms_never_cycle():
 # ------------------------------------------------------------------ human proposal
 
 def test_create_human_proposal_success_and_errors():
+    _lex("ZT_A", "ZT_B", "ZT_Z")
     r = svc.create_human_proposal("component_domain", "ZT_A", "Linux", "Linux", "리눅스 컴포넌트임", "kim")
     assert r["status"] == "proposed" and r["proposer_kind"] == "human"
     assert r["subject"] == "ZT_A" and r["value"] == "Linux" and r["domain_key"] == "Linux"
@@ -515,6 +516,8 @@ def test_create_human_proposal_success_and_errors():
         ("component_domain", "ZT_Z", "Linux", "Linux", "  ", "kim"),
         ("component_domain", "ZT_Z", "Linux", "Linux", "r", ""),
         ("component_broader", "ZT_Z", "ZT_Z", "Linux", "r", "kim"),
+        ("component_domain", "ZT_NOT_IN_LEXICON", "Linux", "Linux", "r", "kim"),  # PR 5: subject must be in lexicon_terms
+        ("component_broader", "ZT_A", "ZT_NOT_IN_LEXICON", "Linux", "r", "kim"),  # ... and so must a broader value
     ]:
         with pytest.raises(OntologyError) as ei:
             svc.create_human_proposal(*args)
@@ -523,6 +526,7 @@ def test_create_human_proposal_success_and_errors():
 
 
 def test_human_proposal_allowed_again_after_reject():
+    _lex("ZT_A")
     p = svc.create_human_proposal("component_domain", "ZT_A", "Linux", "Linux", "r", "kim")
     _verdict(p["id"], "reject", rationale="no")
     again = svc.create_human_proposal("component_domain", "ZT_A", "Linux", "Linux", "r", "kim")
@@ -655,6 +659,7 @@ def _verdict_kw(**over):
 # ---- 1. input validation: OntologyError(400), never a raw DB error
 
 def test_create_human_proposal_field_validation():
+    _lex("ZT_A", "ZT_N", "ZT_" + "s" * 253)
     ok = ("component_domain", "ZT_A", "Linux", "Linux", "r", "kim")
 
     def with_(i, v):
@@ -673,7 +678,7 @@ def test_create_human_proposal_field_validation():
     assert _err(svc.create_human_proposal, "component_domain", "ZT_A", "Linux", "Linux", "line\x00", "kim").status_code == 400
     assert _count("ontology_proposals") == 0
     # exact limits are accepted
-    assert svc.create_human_proposal("component_domain", "s" * 256, "Linux", "Linux", "r" * 4000, "p" * 128)["status"] == "proposed"
+    assert svc.create_human_proposal("component_domain", "ZT_" + "s" * 253, "Linux", "Linux", "r" * 4000, "p" * 128)["status"] == "proposed"
     # multi-line rationale is fine
     assert svc.create_human_proposal("component_domain", "ZT_N", "Linux", "Linux", "a\nb\tc", "kim")["evidence"]["rationale"] == "a\nb\tc"
 
@@ -771,6 +776,7 @@ def test_expert_key_stored_and_unique_across_equivalent_spellings():
 def test_roster_with_double_space_passes_authz_nonce_and_verdict_round_trip():
     from app.ontology_review.authz import authorize_domain_action
 
+    _lex("ZT_A")
     svc.add_expert("Database", "Kim  Lee", "root")
     p = svc.create_human_proposal("component_domain", "ZT_A", "Database", "Database", "why", "x")
     actor = authorize_domain_action(None, auth_mode="off", domain_key="Database", decided_by="kim lee", admin_override=False)
@@ -856,10 +862,12 @@ def test_remove_expert_twice_second_is_404_and_stays_inactive():
 def test_create_human_proposal_on_inactive_domain_is_400():
     from app.db.session import session_scope
 
+    _lex("ZT_A")  # the subject is valid: the 400 below is about the inactive domain only
     with session_scope() as s:
         s.execute(text("UPDATE ontology_domains SET active=false WHERE key='Ceph'"))
     try:
         e = _err(svc.create_human_proposal, "component_domain", "ZT_A", "Ceph", "Ceph", "r", "kim")
+        assert "Ceph" in e.detail
         assert e.status_code == 400
     finally:
         with session_scope() as s:

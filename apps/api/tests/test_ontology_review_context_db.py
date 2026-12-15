@@ -77,6 +77,10 @@ def proposal(subject, kind="component_domain", value="Database", domain="Databas
     with session_scope() as s:
         s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES (:c, :v) ON CONFLICT DO NOTHING"),
                   {"c": subject, "v": list(variants)})
+    if kind == "component_broader":
+        with session_scope() as s:
+            s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES (:c, '{}') ON CONFLICT DO NOTHING"),
+                      {"c": value})
     return svc.create_human_proposal(kind, subject, value, domain, "r", "tester")["id"]
 
 
