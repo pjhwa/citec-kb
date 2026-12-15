@@ -43,6 +43,7 @@
 
     html += linkHtml("bundles", "번들", "/bundles.html", current);
     html += linkHtml("decisions", "사람 확정", "/decisions.html", current);
+    html += linkHtml("ontology", "온톨로지 확정", "/ontology.html", current);
     html += linkHtml("doc", "문서", "/docs/", current);
     html += '<a href="/api/docs" target="_blank" rel="noopener">API</a>';
     html += '<span class="nav-admin">' + linkHtml("admin", "Admin", "/admin.html", current) + "</span>";

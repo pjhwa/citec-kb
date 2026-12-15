@@ -102,6 +102,12 @@ def get_one(proposal_id: str) -> dict[str, Any]:
     return _call(svc.get_proposal, proposal_id)
 
 
+@router.get("/proposals/{proposal_id}/context")
+def get_context(proposal_id: str, limit: int = 3) -> list[dict[str, Any]]:
+    """Evidence documents mentioning the proposal's subject (limit 1..5, validated by the service -> 400)."""
+    return _call(svc.proposal_context, proposal_id, limit)
+
+
 @router.get("/confirmed")
 def get_confirmed() -> list[dict[str, Any]]:
     return _call(svc.confirmed_state)

@@ -112,7 +112,7 @@ def verdict(c, pid, verdict="confirm", who="Kim", headers=None, nn=None, **kw):
 
 ROUTES = [
     ("GET", "/domains", None), ("GET", "/proposals", None), ("GET", "/proposals/x", None),
-    ("GET", "/confirmed", None), ("GET", "/metrics", None), ("GET", "/proposals/x/nonce?decided_by=Kim", None),
+    ("GET", "/proposals/x/context", None), ("GET", "/confirmed", None), ("GET", "/metrics", None), ("GET", "/proposals/x/nonce?decided_by=Kim", None),
     ("POST", "/proposals/x/verdict", {"verdict": "confirm", "nonce": "n", "decided_by": "Kim"}),
     ("POST", "/proposals/x/revoke", {"nonce": "n", "rationale": "r", "decided_by": "Kim"}),
     ("POST", "/proposals", {"kind": "component_domain", "subject": "a", "value": "Linux", "domain_key": "Linux",
