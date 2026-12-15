@@ -12,7 +12,7 @@
 <div class="top" id="topNav" data-page="ontology"></div>
 <div class="wrap">
   <h1>온톨로지 확정</h1>
-  <p class="sub">컴포넌트의 분야 소속과 상위 컴포넌트를 분야 담당 전문가가 직접 판단해 확정합니다. 제안은 규칙(또는 사람)이 만들고, 자동 확정은 없습니다. 판정은 이 화면에서 사람만 합니다.</p>
+  <p class="sub">컴포넌트의 분야 소속과 상위 컴포넌트를 분야 담당 전문가가 직접 판단해 확정합니다. 제안은 규칙·LLM·사람이 만들고, 자동 확정은 없습니다. 판정은 이 화면에서 사람만 합니다.</p>
 
   <div id="disabled" class="o-panel hidden" role="alert">
     <h2>기능이 꺼져 있습니다 (ONTOLOGY_REVIEW_ENABLED)</h2>
@@ -36,9 +36,21 @@
       <span class="grow"></span>
       <button type="button" id="btnReload" class="chip">새로고침</button>
     </div>
+    <div class="o-bar o-filters" role="group" aria-label="목록 필터">
+      <label class="meta" for="fKind">종류
+        <select id="fKind"><option value="">전체</option><option value="component_domain">분야 소속</option><option value="component_broader">상위 컴포넌트</option></select></label>
+      <label class="meta" for="fProposer">제안자
+        <select id="fProposer"><option value="">전체</option><option value="rule">규칙</option><option value="llm">LLM</option><option value="human">사람</option></select></label>
+      <label class="meta" for="fQ">컴포넌트 이름
+        <input class="txt" id="fQ" type="search" maxlength="128" autocomplete="off" placeholder="이름 검색 (부분 일치)"/></label>
+      <button type="button" id="btnFilterReset" class="chip hidden">필터 해제</button>
+      <span class="grow"></span>
+      <button type="button" id="btnNew" class="chip" aria-expanded="false" aria-controls="newPanel">+ 새 제안</button>
+    </div>
+    <div id="newPanel" class="actform hidden" role="group" aria-label="새 제안"></div>
     <div id="list" class="o-list" role="tabpanel" aria-live="polite"><p class="meta">로딩…</p></div>
     <div class="o-more"><button type="button" id="btnMore" class="hidden">더 보기</button></div>
-    <p class="why">키보드: 분야 탭은 ←/→/Home/End, 입력창에서 Enter 제출 · Esc 취소(한글 입력 중에는 동작하지 않음). 반려·수정·철회는 사유가 필수입니다.</p>
+    <p class="why">키보드: 분야 탭은 ←/→/Home/End, 입력창에서 Enter 제출 · Esc 취소(한글 입력 중에는 동작하지 않음). 반려·수정·철회·바로잡기·새 제안은 사유가 필수입니다. 컴포넌트 검색창에서는 ↑/↓로 후보를 고르고 Enter로 선택합니다.</p>
   </div>
 </div>
 <div class="toast" id="toast" role="status"></div>

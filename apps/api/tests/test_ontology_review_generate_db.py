@@ -30,6 +30,7 @@ from app.ontology_review.proposers import (  # noqa: E402
 from app.ontology_review.service import OntologyError, fingerprint  # noqa: E402
 
 LEX = ("Oracle Gtest", "Oracle Gtest RAC")
+HLEX = ("Oracle", "Foo Oracle")  # subjects of human proposals created below (must exist in lexicon_terms)
 
 
 @pytest.fixture(autouse=True)
@@ -40,7 +41,7 @@ def clean():
             s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
             s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
             s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
-            s.execute(text("DELETE FROM lexicon_terms WHERE canonical = ANY(:n)"), {"n": list(LEX)})
+            s.execute(text("DELETE FROM lexicon_terms WHERE canonical = ANY(:n)"), {"n": list(LEX) + list(HLEX)})
             s.execute(text("DELETE FROM documents WHERE external_id LIKE 'GT-%'"))
             s.execute(text("UPDATE ontology_domains SET active = true"))
 
@@ -144,7 +145,14 @@ def test_revoked_or_superseded_do_not_block_a_new_proposal(closed):
     assert sorted(r[4] for r in rows() if r[:3] == ("component_domain", "Oracle", "Database")) == sorted([closed, "proposed"])
 
 
+def _seed_human_lex():
+    with session_scope() as s:
+        for n in HLEX:
+            s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES (:c, '{}') ON CONFLICT DO NOTHING"), {"c": n})
+
+
 def test_confirmed_and_human_proposals_count_as_open_duplicates():
+    _seed_human_lex()
     run(components=COMPS)
     set_status("component_domain", "Oracle", "Database", "confirmed")
     svc.create_human_proposal("component_broader", "Foo Oracle", "Oracle", "Database", "r", "kim")
@@ -325,6 +333,8 @@ def test_mention_query_looks_only_at_canonical_and_seven_variants():
 
 
 def test_conflicting_open_proposal_committed_between_read_and_flush_is_a_409():
+    _seed_human_lex()
+
     def counter(session, comp):
         svc.create_human_proposal("component_domain", "Oracle", "Database", "Database", "race", "kim")
         return 0, False

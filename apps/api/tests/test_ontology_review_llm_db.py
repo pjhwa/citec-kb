@@ -146,6 +146,16 @@ def test_open_duplicate_between_proposers_is_skipped():
 
 
 def test_human_open_proposal_for_subject_means_no_llm_call():
+    with session_scope() as s:
+        s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES ('Zzqx Gllm A', '{}') ON CONFLICT DO NOTHING"))
+    try:
+        _human_open_proposal_body()
+    finally:
+        with session_scope() as s:
+            s.execute(text("DELETE FROM lexicon_terms WHERE canonical = 'Zzqx Gllm A'"))
+
+
+def _human_open_proposal_body():
     svc.create_human_proposal("component_domain", "Zzqx Gllm A", "Network", "Network", "r", "human")
     f = Fake()
     rep = run([llm(f)], components=[Component("Zzqx Gllm A")])
