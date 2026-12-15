@@ -213,11 +213,14 @@ def delete_expert(domain_key: str = Query(..., min_length=1, max_length=64),
 
 @router.post("/generate")
 def post_generate(dry_run: bool = False, llm: Optional[bool] = None, retry_llm: bool = False,
-                  principal: Principal = Depends(_ADMIN)) -> dict[str, Any]:
+                  llm_broader: Optional[bool] = None, principal: Principal = Depends(_ADMIN)) -> dict[str, Any]:
     """`llm=false` forces rules only; omitted/true follow ONTOLOGY_LLM_ENABLED (the flag is the master switch).
-    The response gains an `llm` object only when the LLM stage was configured (dry_run never calls the LLM)."""
+    `llm_broader=false` skips only the LLM broader stage (it also needs ONTOLOGY_LLM_BROADER_ENABLED; true cannot
+    enable it). The response gains an `llm` object only when the LLM stage was configured (dry_run never calls the
+    LLM); its `broader` sub-object appears only when the broader stage was configured."""
     settings = get_settings()
-    proposers = build_proposers(settings) if llm is None else build_proposers(settings, use_llm=llm)
+    kwargs = {k: v for k, v in (("use_llm", llm), ("use_llm_broader", llm_broader)) if v is not None}
+    proposers = build_proposers(settings, **kwargs)
 
     def run() -> dict[str, Any]:
         with session_scope() as s:

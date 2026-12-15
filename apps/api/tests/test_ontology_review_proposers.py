@@ -334,3 +334,127 @@ def test_matched_keywords_are_sorted():
     out = propose(C("Oracle", "MySQL", "PostgreSQL", "MariaDB", "Tibero", "DB2"))
     kw = out[0].evidence["matched_keywords"]
     assert kw == sorted(kw) and len(kw) == 6
+
+
+# ---------------------------------------------------------------- alias-aware broader (spec 14.3)
+
+OLD_FP_EVIDENCE_KEYS = {"rule", "contained", "primary_domain"}
+
+
+def test_alias_of_a_candidate_links_the_subject_and_records_matched_alias():
+    out = propose(C("Kubernetes", "쿠버네티스", "k8s", "K8s"), C("SKE_K8S", "SKE Kubernetes"))
+    (b,) = broader(out, "SKE_K8S")
+    assert (b.value, b.domain_key) == ("Kubernetes", "Kubernetes")
+    assert b.evidence["matched_alias"] == "k8s" and b.evidence["contained"] == "Kubernetes"
+    assert b.evidence["rule"] == "name_containment" and b.proposer_detail == {"rule": "name_containment"}
+
+
+def test_canonical_match_records_the_canonical_name_as_matched_alias():
+    (b,) = broader(propose(C("Oracle", "orcl-db"), C("Oracle RAC")), "Oracle RAC")
+    assert b.evidence["matched_alias"] == "Oracle" and b.value == "Oracle"
+
+
+def test_candidate_matching_through_canonical_and_alias_counts_once_and_prefers_canonical():
+    out = propose(C("Oracle", "oracle", "ORACLE", "Oracle DB"), C("Oracle RAC"))
+    bs = broader(out, "Oracle RAC")
+    assert len(bs) == 1 and bs[0].evidence["matched_alias"] == "Oracle"
+
+
+def test_fingerprint_is_the_pre_alias_fingerprint_so_rejected_proposals_stay_rejected():
+    (b,) = broader(propose(C("Oracle", "orcl-db"), C("Oracle RAC")), "Oracle RAC")
+    old = {"rule": "name_containment", "contained": "Oracle", "primary_domain": "Database"}
+    assert b.fingerprint_evidence == old
+    assert set(b.evidence) == OLD_FP_EVIDENCE_KEYS | {"matched_alias"}
+    (b2,) = broader(propose(C("Oracle", "orcl-db"), C("Orcl-DB Node", "DBMS")), "Orcl-DB Node")
+    assert b2.evidence["matched_alias"] == "orcl-db" and b2.fingerprint_evidence["contained"] == "Oracle"
+    assert fingerprint(b.kind, b.subject, b.value, b.fingerprint_evidence or b.evidence) == \
+        fingerprint("component_broader", "Oracle RAC", "Oracle", old)
+
+
+def test_subjects_own_variants_are_not_used_to_find_a_parent():
+    out = propose(C("Oracle"), C("Zed Box", "Oracle Zed Box Pro"))
+    assert domains(out, "Zed Box") == ["Database"]
+    assert broader(out, "Zed Box") == []
+
+
+@pytest.mark.parametrize("alias,linked", [
+    ("db", False),        # 2 ascii chars
+    ("go", False),
+    ("1234", False),      # digits only
+    ("dbx", True),        # 3 chars
+    ("k8s", True),
+    ("넷앱", True),        # 2 Hangul chars are a real word
+    ("행", False),         # 1 char
+])
+def test_short_and_numeric_aliases_are_ignored(alias, linked):
+    out = propose(C("Oracle", alias), C(f"Pre {alias} Post", "DBMS"))
+    assert bool(broader(out, f"Pre {alias} Post")) is linked
+
+
+def test_canonical_names_keep_working_even_when_short():
+    out = propose(C("DB2"), C("DB2 Cluster"))
+    assert [b.value for b in broader(out, "DB2 Cluster")] == ["DB2"]
+
+
+def test_alias_claimed_by_two_components_is_ambiguous_and_ignored():
+    out = propose(C("Oracle", "orax"), C("MySQL", "orax"), C("Orax Node", "DBMS"))
+    assert broader(out, "Orax Node") == []
+
+
+def test_alias_equal_to_another_components_canonical_is_ignored_for_the_variant_owner():
+    out = propose(C("Oracle"), C("MySQL", "oracle"), C("Oracle Node", "DBMS"))
+    assert [b.value for b in broader(out, "Oracle Node")] == ["Oracle"]
+
+
+def test_alias_repeated_inside_one_component_is_not_ambiguous():
+    out = propose(C("Kubernetes", "k8s", "K8S", "K8s"), C("SKE_K8S", "SKE Kubernetes"))
+    assert [b.value for b in broader(out, "SKE_K8S")] == ["Kubernetes"]
+
+
+def test_alias_needs_whole_tokens():
+    out = propose(C("Oracle", "orax"), C("Oraxvm Node", "DBMS"), C("Orax19c Node", "DBMS"))
+    assert broader(out, "Oraxvm Node") == [] and broader(out, "Orax19c Node") == []
+
+
+def test_longest_alias_match_wins_by_tokens_then_chars_then_casefold():
+    out = propose(C("Oracle", "orcl"), C("Oracle Standby", "orcl standby"), C("Orcl Standby Site Node", "DBMS"))
+    (x,) = broader(out, "Orcl Standby Site Node")
+    assert (x.value, x.evidence["matched_alias"]) == ("Oracle Standby", "orcl standby")
+    comps = [C("Oracle", "orclx"), C("MySQL", "orcl"), C("Orclx Orcl Node", "DBMS")]
+    for order in (comps, comps[::-1]):
+        (y,) = broader(RuleProposer().propose(order), "Orclx Orcl Node")
+        assert (y.value, y.evidence["matched_alias"]) == ("Oracle", "orclx")
+    comps = [C("Beta", "shr1", "DBMS"), C("Alpha", "shr2", "DBMS"), C("Shr1 Shr2 Node", "DBMS")]
+    for order in (comps, comps[::-1]):
+        assert [b.value for b in broader(RuleProposer().propose(order), "Shr1 Shr2 Node")] == ["Alpha"]
+
+
+def test_canonical_wins_over_an_equally_long_alias_of_the_same_candidate():
+    # canonical 'Oracle' and variant 'Orcale' are both 1 token / 6 chars and both occur in the subject
+    (b,) = broader(propose(C("Oracle", "Orcale"), C("Orcale Oracle Node", "DBMS")), "Orcale Oracle Node")
+    assert b.evidence["matched_alias"] == "Oracle"
+
+
+def test_alias_candidate_must_have_the_subjects_primary_domain():
+    out = propose(C("Oracle", "orx9"), C("Orx9 Box", "리눅스"))
+    assert domains(out, "Orx9 Box") == ["Linux"] and broader(out, "Orx9 Box") == []
+    out = propose(C("Oracle", "orx9"), C("Orx9 Box", "DBMS"))
+    assert [(b.value, b.domain_key) for b in broader(out, "Orx9 Box")] == [("Oracle", "Database")]
+
+
+def test_alias_link_requires_candidate_canonical_shorter_than_subject_so_no_cycles():
+    a = C("Oracle Xaa", "xbk")
+    b = C("Xbk Thing", "xaa", "DBMS")
+    for order in ([a, b], [b, a]):
+        out = RuleProposer().propose(order)
+        assert [d for d in out if d.kind == "component_broader"] == []
+
+
+def test_alias_rule_is_input_order_independent():
+    comps = [C("Kubernetes", "k8s"), C("SKE_K8S", "SKE Kubernetes"), C("Oracle", "orcl"), C("Oracle RAC"),
+             C("Orcl Standby Site", "DBMS")]
+
+    def key(ds):
+        return sorted((d.kind, d.subject, d.value, d.domain_key, repr(sorted(d.evidence.items()))) for d in ds)
+
+    assert key(RuleProposer().propose(comps)) == key(RuleProposer().propose(list(reversed(comps))))

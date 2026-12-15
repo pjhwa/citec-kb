@@ -35,7 +35,8 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | `ONTOLOGY_PROJECT_ENABLED` | `false` | 꺼져 있으면 `cli project`가 Neo4j에 **쓰지 않고** 종료 코드 4로 거부한다(`--dry-run`과 `verify`는 읽기 전용이라 꺼져 있어도 된다). API 라우트와는 무관 |
 | `ONTOLOGY_ADMIN_OVERRIDE` | `false` | 켜면 담당자 명단에 없는 admin도 모든 분야를 판정할 수 있고 판정에 `acted_as_admin=true`가 기록된다 |
 | `ONTOLOGY_LLM_ENABLED` | `false` | 켜면 `generate`가 LLM 제안기도 실행한다(규칙이 분야를 못 맞춘 컴포넌트만). 이 플래그가 마스터 스위치다: 꺼져 있으면 `--llm`/`?llm=true`로도 켤 수 없다. 켜져 있어도 LLM 백엔드(OpenRouter 키 또는 Fabrix 설정)가 없으면 경고 로그만 남기고 규칙만 실행한다 |
-| `ONTOLOGY_LLM_MAX_CALLS` | `20` | 실행(1회 generate)당 LLM 호출 상한(0 이상). 넘는 배치는 처리하지 않고 보고서에 `truncated=true` |
+| `ONTOLOGY_LLM_BROADER_ENABLED` | `false` | 켜면 `generate`가 **분야 LLM 단계 다음에** LLM 상하위 제안기를 실행한다(아래 "LLM 상하위 제안기"). `ONTOLOGY_LLM_ENABLED`도 켜져 있어야 동작하며 이 플래그가 이 단계의 마스터 스위치다(`--llm`/`?llm_broader=true`로 켤 수 없다). 꺼져 있으면 기존 동작과 완전히 같다 |
+| `ONTOLOGY_LLM_MAX_CALLS` | `20` | 실행(1회 generate)당 LLM 호출 상한(0 이상). **분야 단계와 상하위 단계가 이 상한을 합쳐서 쓴다**(한 번의 generate는 어떤 경우에도 이 값을 넘겨 호출하지 않는다). 넘는 배치는 처리하지 않고 보고서에 `truncated=true` |
 | `ONTOLOGY_LLM_BATCH_SIZE` | `20` | 호출 1회에 보내는 컴포넌트 수(1..50) |
 | `ONTOLOGY_LLM_DEADLINE_SECONDS` | `300` | LLM 단계의 전체 시간 예산(10..3600초). 이 시간이 지나면 **새 호출을 시작하지 않고**(진행 중 호출은 끝날 때까지 기다린다) `truncated`·`deadline_reached`를 보고한다. API 프록시 타임아웃(600초)보다 충분히 작게 둔다 |
 
@@ -63,7 +64,7 @@ AI(MCP)에는 판정 도구가 없다. 판정은 UI/API에서 단회 nonce(60초
 | `GET /experts` | admin | 담당자 명단 (`domain`, `include_inactive`) |
 | `POST /experts` | admin | `{domain_key, principal_name}` 등록(비활성이면 재활성) |
 | `DELETE /experts?domain_key=&principal_name=` | admin | 비활성화(이력 유지) |
-| `POST /generate?dry_run=&llm=&retry_llm=` | admin | 제안기 실행. `dry_run=true`는 저장 없이 같은 보고서만 반환(**LLM을 호출하지 않는다**). `llm=false`는 이번 실행만 규칙 전용(생략·`true`는 `ONTOLOGY_LLM_ENABLED`를 따른다). `retry_llm=true`는 이미 물어본 컴포넌트도 다시 묻는다. LLM 제안기가 구성된 경우에만 응답에 `llm` 객체가 추가된다 |
+| `POST /generate?dry_run=&llm=&llm_broader=&retry_llm=` | admin | 제안기 실행. `dry_run=true`는 저장 없이 같은 보고서만 반환(**LLM을 호출하지 않는다**). `llm=false`는 이번 실행만 규칙 전용(분야·상하위 LLM 단계 모두 끔; 생략·`true`는 `ONTOLOGY_LLM_ENABLED`를 따른다). `llm_broader=false`는 LLM 상하위 단계만 끈다(`true`는 `ONTOLOGY_LLM_BROADER_ENABLED`를 못 켠다). `retry_llm=true`는 이미 물어본 컴포넌트도 다시 묻는다(두 LLM 단계 모두). LLM 제안기가 구성된 경우에만 응답에 `llm` 객체가 추가되고, 상하위 단계가 구성된 경우에만 그 안에 `broader` 하위 객체가 붙는다 |
 
 `/proposals/{id}/context`의 `limit`: 정수가 아니면(`abc`) **422**(pydantic, `detail`은 목록), 정수지만 1..5 밖이거나 bool이면 **400**(서비스 검증, `detail`은 문자열). 본문·쿼리의 형식 위반은 422, 서비스가 값을 검증해 거부하면 400이다.
 
@@ -210,6 +211,46 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 - LLM 제공자에게 전송되는 것은 **컴포넌트 정규 이름과 변형어뿐**이다(문서 본문, 사용자, 티켓 등은 보내지 않는다). 프롬프트와 응답은 저장하지 않는다.
 - 호출은 설정한 백엔드(OpenRouter 또는 사내 Fabrix)의 과금 대상이다. 처음에는 `ONTOLOGY_LLM_MAX_CALLS`를 작게 두고 결과 품질을 검수 큐에서 확인한 뒤 올린다.
 - **검증 범위: LLM 경로는 가짜 클라이언트로만 검증했다.** 실제 모델 호출은 개발 중 한 번도 하지 않았다(자동 테스트·스모크 모두). 따라서 실제 모델의 응답 형식 준수율, 분야 정확도, 과금·지연은 운영에서 처음 관찰된다. 켜기 전 **CLI로** `ONTOLOGY_LLM_ENABLED=true ONTOLOGY_LLM_MAX_CALLS=1 python -m app.ontology_review.cli generate`를 한 번 돌려 `llm.batches_failed`/`discarded_items`를 확인하는 것을 권한다(API가 아니라 CLI: 시간 제한·로그를 직접 볼 수 있다).
+
+## 별칭 인식 상위 규칙 (PR 6)
+
+규칙 제안기의 이름 포함 규칙(`name_containment`)은 상위 **후보 컴포넌트의 변형어(variants)도 별칭으로** 본다. 예: `SKE_K8S`는 정규 이름 `Kubernetes`가 아니라 그 변형어 `k8s`를 가진 컴포넌트 아래로 제안된다(근거 `matched_alias: "k8s"`).
+
+- 유지되는 규칙: 토큰 단위 연속 포함(부분 문자열 아님), 별칭 토큰 수 < 하위 토큰 수, **하위의 주 분야**를 후보가 가질 것, 가장 긴 일치(토큰 수 → 글자 수 → casefold 이름) 우선, 자기 자신 제외, 입력 순서와 무관한 결정적 결과. 하위 컴포넌트 **자신의 변형어는 상위를 찾는 데 쓰지 않는다**(정규 이름 기준).
+- 후보가 정규 이름과 별칭 양쪽으로 맞아도 한 번만 센다(정규 이름 우선, `matched_alias`는 정규 이름).
+- **별칭 안전장치**(변형어에만 적용, 정규 이름은 그대로): ① 글자·숫자가 ASCII 3자 미만(`go`, `db`, `fs`, `rx`)이거나 숫자뿐이면 무시(한글 등은 2자 이상), ② 같은 토큰을 **다른 컴포넌트도** 정규 이름이나 변형어로 가지면(모호) 무시, ③ 변형어 별칭은 후보의 **정규 이름 토큰 수가 하위보다 적을 때만** 인정한다(링크가 항상 더 짧은 쪽으로만 이어져 별칭으로도 사이클이 생기지 않는다).
+- **지문은 이전과 같다.** `evidence`에 `matched_alias`가 추가됐지만 지문은 예전 근거 `{rule, contained, primary_domain}`으로만 계산(`fingerprint_evidence`)하므로 이 규칙 도입 전에 반려된 제안은 그대로 반려로 남고(재제안 없음), 열린 제안은 (kind, subject, value) 중복으로 건너뛴다. 별칭 때문에 값이 달라진 제안은 새 (kind, subject, value)이므로 새 제안이다.
+- 개발 시드(`data/seeds/lexicon/core.json`, 75개): 상위 제안 **2건 → 3건**. 새 링크는 `SKE_K8S → Kubernetes`(별칭 `k8s`) 하나이며 의심 사례는 없었다. 안전장치는 이 시드에서는 결과를 바꾸지 않는다(시드 변형어에 충돌하는 짧은 별칭이 없음); 단위 테스트가 충돌·짧은 별칭 사례를 검증한다. 운영 렉시콘은 더 커서 건수가 달라질 수 있으니 `generate --dry-run`으로 먼저 건수를 본다.
+
+## LLM 상하위 제안기 (PR 6)
+
+분야가 **사람에 의해 확정된**(`component_domain`, `confirmed`) 컴포넌트에게 같은 분야의 다른 확정 컴포넌트 중 상위(broader) 하나(또는 `null`)를 고르게 한다. 코드: `app/ontology_review/llm_broader.py`.
+
+**켜기**: `ONTOLOGY_LLM_ENABLED=true` + `ONTOLOGY_LLM_BROADER_ENABLED=true`(기본 꺼짐). 단계 순서는 규칙 → 분야 LLM → 상하위 LLM. `generate --no-llm`은 둘 다, `generate --no-llm-broader`(API `llm_broader=false`)는 상하위 단계만 끈다. `--dry-run`은 어느 단계도 LLM을 호출하지 않고 기록도 쓰지 않는다. `--retry-llm`은 두 단계의 기록을 모두 무시한다.
+
+```bash
+# 분야를 전문가가 확정한 뒤에, 처음에는 호출 1회로 CLI에서
+ONTOLOGY_LLM_ENABLED=true ONTOLOGY_LLM_BROADER_ENABLED=true ONTOLOGY_LLM_MAX_CALLS=1 \
+  docker compose exec -T api python -m app.ontology_review.cli generate
+```
+
+**대상과 닫힌 집합**
+- 대상: 분야가 확정된 컴포넌트 중 열린(`proposed`/`confirmed`) 상위 제안이 없는 것. 선택지(후보)는 **같은 분야로 확정된 다른 컴포넌트**뿐이며 LLM은 그중 하나 또는 `null`만 고를 수 있다(후보 밖 이름·자기 자신·대소문자 다른 이름은 폐기). 컴포넌트·분야는 모델 출력으로 생기지 않는다. 렉시콘에 없는 확정 컴포넌트는 보내지도 묻지도 않는다.
+- 분야 확정이 없거나 확정 컴포넌트가 2개 미만인 분야는 묻지 않는다(`skipped_small_domain`). **여러 분야로 확정된 컴포넌트는 분야마다 한 번씩** 묻는다(각각 그 분야의 후보로).
+- 후보 목록은 프롬프트당 최대 200개. 분야의 확정 컴포넌트가 200개를 넘으면 배치의 이름·변형어와 토큰을 공유하는 후보를 먼저, 그다음 이름순으로 200개를 보낸다(결정적, `candidates_capped`로 보고). 검증은 **그 프롬프트에 실제로 보낸 후보**만 허용한다.
+- 이미 **확정된 상위 관계로 사이클**을 만드는 부모는 제안 전에 거른다(`skipped_cycle`, 기록은 `discarded`). 확정 시점의 사이클 검사는 그대로 남는다.
+
+**물어본 기록**: 같은 테이블 `ontology_llm_asks`(새 마이그레이션 없음)를 쓰되 `ontology_llm_asks`의 키가 `(subject, prompt_version)`이라 분야를 담을 수 없으므로 **분야를 prompt_version에 넣는다**: `broader-v1:<분야 키>`(64자 제한, 넘는 분야는 건너뜀 `skipped_oversized_domain`). 분야 단계 기록(`ontology-domain-v1`)과 섞이지 않는다. 처리된 답(유효한 부모 → `proposed`, `null` → `null`, 무효·목록 밖·사이클 → `discarded`)만 기록하고, 실패한 배치·응답에서 빠진 컴포넌트·상한/시한으로 못 물은 컴포넌트는 기록하지 않아 다음 실행에서 이어서 처리한다.
+
+**제안 기록**: `kind=component_broader`, `proposer_kind=llm`, `domain_key`=하위의 확정 분야, `proposer_detail={model, prompt_version}`, `evidence={rule:"llm_broader_selection", model, prompt_version, reason?}`. 지문은 `(kind, subject, value)`와 고정 근거 `{rule:"llm_broader_selection"}`뿐이라 신뢰도·모델·reason이 바뀌어도 반려된 제안이 되살아나지 않는다. 자동 확정은 없다. 같은 (subject, parent)를 규칙 제안기가 먼저 만들었으면 열린 중복으로 건너뛴다.
+
+**예산과 안전**: `ONTOLOGY_LLM_MAX_CALLS`·`ONTOLOGY_LLM_DEADLINE_SECONDS`는 **분야 단계와 합산**한다(분야 단계가 쓴 호출·시간을 뺀 나머지만 쓰며, 남지 않으면 `truncated=true`로 호출 없이 끝난다). 분야 단계에서 `LLMUnavailable`(키·크레딧)이 나면 상하위 단계는 시도하지 않는다. 온도 0, 배치당 `ONTOLOGY_LLM_BATCH_SIZE`개 컴포넌트, 연속 3개 배치 실패 시 중단, DB 연결·advisory lock 없이 호출(읽기 → 호출 → 쓰기). 확정 분야는 읽기 단계에서 한 번 읽으므로 같은 실행에서 방금 확정된 분야는 반영되지 않는다.
+
+**전송 데이터**: 하위 컴포넌트의 **이름·변형어**, 같은 분야 후보의 **이름·변형어(후보당 최대 4개)**, 그 분야 키뿐이다. 문서·사용자·티켓은 보내지 않는다. 이름·변형어·분야 키는 모두 `BEGIN_DATA`/`END_DATA` 사이 한 줄 JSON으로만 들어가고 `< > ` & U+2028/2029/0085`는 이스케이프된다(분야 단계와 같은 도우미).
+
+**보고서**: `llm.broader` 하위 객체 — `calls`, `proposed`, `null`(모델이 null), `discarded_items`, `batches_failed`, `truncated`, `deadline_reached`, `aborted_after_failures`, `unavailable`, `excluded`(열린 상위 제안이 있어 대상 아님), `skipped_already_asked`, `skipped_small_domain`, `skipped_not_in_lexicon`, `skipped_oversized`, `skipped_collision`, `skipped_oversized_domain`, `skipped_cycle`, `candidates_capped`. CLI 출력은 `... llm: ...  broader: ...` 순이다.
+
+**첫 실행 권장**: 담당자가 분야를 확정한 **뒤에**, `ONTOLOGY_LLM_MAX_CALLS=1`로 **CLI**에서 한 번 돌려 `broader: batches_failed`/`discarded_items`/`null` 비율을 보고 검수 큐의 품질을 확인한 뒤 상한을 올린다. 이 단계도 가짜 클라이언트로만 검증했고 실제 모델 호출은 한 번도 하지 않았다.
 
 ## 한계
 

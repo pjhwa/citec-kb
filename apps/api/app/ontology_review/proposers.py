@@ -135,8 +135,67 @@ def _rule_domains(component: Component) -> dict[str, list[str]]:
     return out
 
 
+MIN_ALIAS_CHARS = 3  # a VARIANT used as a parent alias needs >= 3 letters/digits (>= 2 for non-ASCII words)
+
+
+def _alias_ok(tokens: tuple[str, ...]) -> bool:
+    """Safeguard for variants used as aliases: not blank, not digits-only, not a 1-2 letter ASCII abbreviation
+    (`go`, `db`, `fs`, `rx` would match far too many names). Canonical names are never filtered."""
+    joined = "".join(tokens)
+    if not joined or joined.isdigit():
+        return False
+    if joined.isascii():
+        return len(joined) >= MIN_ALIAS_CHARS
+    return len(joined) >= 2
+
+
+def _alias_table(comps: Sequence[Component]) -> dict[str, tuple[tuple[str, tuple[str, ...]], ...]]:
+    """canonical -> ((alias string, alias tokens), ...): the canonical name first, then usable variants.
+
+    A variant is dropped when it is unsafe (`_alias_ok`), when it tokenizes like the canonical name (the canonical
+    match is preferred and counts once) or like an earlier alias of the same component, or when ANOTHER component
+    also owns those tokens as canonical or variant (ambiguous: it would not say which component is the parent)."""
+    owners: dict[tuple[str, ...], set[str]] = {}
+    for c in comps:
+        for n in (c.canonical, *c.variants):
+            t = tokenize(n)
+            if t:
+                owners.setdefault(t, set()).add(c.canonical)
+    out: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {}
+    for c in comps:
+        ctoks = tokenize(c.canonical)
+        seen = {ctoks}
+        lst = [(c.canonical, ctoks)]
+        for v in c.variants:
+            t = tokenize(v)
+            if not t or t in seen or not _alias_ok(t) or owners.get(t, set()) - {c.canonical}:
+                continue
+            seen.add(t)
+            lst.append((v, t))
+        out[c.canonical] = tuple(lst)
+    return out
+
+
+def _best_alias_hit(otoks: tuple[str, ...], aliases: Sequence[tuple[str, tuple[str, ...]]],
+                    subject_toks: tuple[str, ...]) -> Optional[tuple[tuple[str, ...], str]]:
+    """The candidate's longest alias contained in the subject's tokens (tokens, then chars; canonical wins ties).
+    A variant alias additionally needs the candidate's canonical name to be strictly shorter (in tokens) than the
+    subject, which keeps every parent link strictly decreasing in length: no cycles can arise from aliases."""
+    best: Optional[tuple[Any, tuple[str, ...], str]] = None
+    for i, (alias, atoks) in enumerate(aliases):
+        if not token_contains(atoks, subject_toks):
+            continue
+        if i > 0 and len(otoks) >= len(subject_toks):
+            continue
+        key = (-len(atoks), -len(alias), i)
+        if best is None or key < best[0]:
+            best = (key, atoks, alias)
+    return None if best is None else (best[1], best[2])
+
+
 class RuleProposer:
-    """Deterministic proposer: domain keyword rules + whole-token name containment."""
+    """Deterministic proposer: domain keyword rules + whole-token name containment (canonical names and, for the
+    candidate side only, its variants as aliases)."""
 
     def propose(self, components: Sequence[Component]) -> list[ProposalDraft]:
         comps = [c for c in components if c.canonical and c.canonical.strip()]
@@ -149,25 +208,32 @@ class RuleProposer:
                     kind="component_domain", subject=c.canonical, value=domain, domain_key=domain,
                     proposer_kind="rule", proposer_detail={"rule": rule}, confidence=None,
                     evidence={"rule": rule, "matched_keywords": keywords}))
+        aliases = _alias_table(comps)
         for c, doms, toks in info:
             if not doms or not toks:
                 continue
             primary = next(iter(doms))  # the subject's PRIMARY domain: first rule domain in taxonomy order
-            best: Optional[tuple[Any, Component]] = None
+            best: Optional[tuple[Any, Component, str]] = None
             for other, odoms, otoks in info:
-                if other.canonical == c.canonical or not token_contains(otoks, toks):
+                if other.canonical == c.canonical or primary not in odoms:
                     continue
-                if primary not in odoms:
+                hit = _best_alias_hit(otoks, aliases.get(other.canonical, ()), toks)
+                if hit is None:
                     continue
-                key = (-len(otoks), -len(other.canonical), other.canonical.casefold(), other.canonical)
+                atoks, alias = hit
+                key = (-len(atoks), -len(alias), other.canonical.casefold(), other.canonical)
                 if best is None or key < best[0]:
-                    best = (key, other)
+                    best = (key, other, alias)
             if best is not None:
-                other = best[1]
+                other, alias = best[1], best[2]
+                base = {"rule": "name_containment", "contained": other.canonical, "primary_domain": primary}
                 drafts.append(ProposalDraft(
                     kind="component_broader", subject=c.canonical, value=other.canonical, domain_key=primary,
                     proposer_kind="rule", proposer_detail={"rule": "name_containment"}, confidence=None,
-                    evidence={"rule": "name_containment", "contained": other.canonical, "primary_domain": primary}))
+                    evidence={**base, "matched_alias": alias},
+                    # `matched_alias` is descriptive only: the fingerprint stays the pre-alias one so a proposal
+                    # rejected before the alias rule existed is still recognised as rejected.
+                    fingerprint_evidence=base))
         return drafts
 
 
@@ -229,21 +295,41 @@ def generate_proposals(
                 select(OntologyProposal.subject).where(OntologyProposal.kind == "component_domain",
                                                        OntologyProposal.status.in_(_OPEN_STATUSES))).all())
             asked_by_version: dict[str, frozenset[str]] = {}
+            contexts: dict[int, Any] = {}  # domain-scoped (broader) stages read their own context here
+            for p in proposers:
+                if getattr(p, "uses_llm", False) and getattr(p, "domain_scoped", False):
+                    contexts[id(p)] = p.load_context(rs, retry=retry_llm)
             if not retry_llm:
                 for p in proposers:
                     v = getattr(p, "prompt_version", None)
-                    if getattr(p, "uses_llm", False) and v not in asked_by_version:
+                    if (getattr(p, "uses_llm", False) and not getattr(p, "domain_scoped", False)
+                            and v not in asked_by_version):
                         asked_by_version[v] = frozenset(rs.scalars(
                             select(OntologyLlmAsk.subject).where(OntologyLlmAsk.prompt_version == v)).all())
         # Phase 2: proposers run with no DB connection held (the LLM calls can take minutes).
+        calls_used = 0
+        elapsed_used = 0.0
+        unavailable = False
         for p in proposers:
             if not getattr(p, "uses_llm", False):
                 drafts.extend(p.propose(comps))
                 continue
-            drafts.extend(p.propose(comps, exclude_subjects=have_open,
-                                    asked_subjects=asked_by_version.get(getattr(p, "prompt_version", None),
-                                                                        frozenset())))
-            llm_stats = dict(getattr(p, "last_stats", None) or {})
+            if getattr(p, "domain_scoped", False):
+                # The broader stage shares the run's LLM budget (calls, wall clock) with the stages before it and
+                # does not even start when one of them found the backend unusable.
+                drafts.extend(p.propose(comps, context=contexts[id(p)], calls_used=calls_used,
+                                        elapsed_used=elapsed_used, prior_unavailable=unavailable))
+                broader_stats = dict(getattr(p, "last_stats", None) or {})
+                llm_stats = {**(llm_stats or {}), "broader": broader_stats}
+            else:
+                drafts.extend(p.propose(comps, exclude_subjects=have_open,
+                                        asked_subjects=asked_by_version.get(getattr(p, "prompt_version", None),
+                                                                            frozenset())))
+                llm_stats = dict(getattr(p, "last_stats", None) or {})
+            st = getattr(p, "last_stats", None) or {}
+            calls_used += int(st.get("calls", 0))
+            elapsed_used += float(getattr(p, "elapsed", 0.0) or 0.0)
+            unavailable = unavailable or bool(st.get("unavailable"))
             llm_runs.append(p)
         # Phase 3: the write transaction (advisory lock, duplicate/rejected checks, inserts) starts here.
         session.execute(select(func.pg_advisory_xact_lock(func.hashtext(_GENERATE_LOCK_NAME))))
@@ -286,8 +372,12 @@ def generate_proposals(
             proposer_detail=dict(d.proposer_detail), confidence=d.confidence, evidence=evidence, fingerprint=fp))
     if not dry_run:
         for p in llm_runs:
-            rows = [{"subject": subj, "prompt_version": p.prompt_version, "model": p.model_id, "outcome": out}
-                    for subj, out in sorted((getattr(p, "last_asks", None) or {}).items())]
+            if getattr(p, "domain_scoped", False):  # last_asks keys are (subject, domain): version encodes the domain
+                rows = [{"subject": subj, "prompt_version": p.ask_version(dom), "model": p.model_id, "outcome": out}
+                        for (subj, dom), out in sorted((getattr(p, "last_asks", None) or {}).items())]
+            else:
+                rows = [{"subject": subj, "prompt_version": p.prompt_version, "model": p.model_id, "outcome": out}
+                        for subj, out in sorted((getattr(p, "last_asks", None) or {}).items())]
             if rows:
                 ins = pg_insert(OntologyLlmAsk).values(rows)
                 session.execute(ins.on_conflict_do_update(

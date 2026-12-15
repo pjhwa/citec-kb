@@ -221,3 +221,22 @@ confirmed ──(같은 subject에 새 상위 확정)──▶ superseded      (
 |---|---|
 | 5 | 14.1 사람 제안 폼·필터·컴포넌트 검색, 14.2 바로잡기(백엔드+화면) |
 | 6 | 14.3 별칭 인식 규칙, 14.4 LLM 상하위 제안기 |
+
+### 14.6 구현 세부 (PR 6)
+결정 근거와 측정 결과. 앞 절과 다르면 이 절이 우선한다. 새 마이그레이션 없음.
+
+**별칭 규칙**
+- 상위 후보의 변형어를 정규 이름과 같은 방식(`tokenize`)으로 별칭화한다. 후보당 가장 좋은 별칭(토큰 수 → 글자 수 → 정규 이름 우선)을 고르고, 후보 간에는 별칭 토큰 수 → 별칭 글자 수 → 후보 이름 casefold 순이다. 정규 이름만 있을 때의 결과는 이전과 동일하다.
+- **지문**: `evidence`에 `matched_alias`를 추가했지만 `ProposalDraft.fingerprint_evidence`를 예전 근거 `{rule, contained, primary_domain}`으로 고정했다. 그래야 (a) 별칭 규칙 이전에 반려된 `name_containment` 제안이 같은 (subject, value)로 다시 나와도 반려 지문과 일치해 재제안되지 않고, (b) 어떤 별칭으로 맞았는지가 바뀌어도 지문이 바뀌지 않는다. 열린 제안은 (kind, subject, value) 키로 이미 중복 처리된다. 별칭 때문에 처음 나오는 (subject, value)는 새 제안이다.
+- **안전장치(근거)**: 변형어 별칭은 ASCII 3자 미만(`go`, `db`, `fs`, `rx`)·숫자뿐이면 무시하고, 다른 컴포넌트도 같은 토큰을 가지면(정규 이름 또는 변형어) 모호하므로 무시하며, 후보의 정규 이름 토큰 수가 하위보다 **엄격히 적을 때만** 인정한다(별칭 링크가 항상 길이 순으로 줄어 사이클이 구조적으로 불가능). 정규 이름은 이전처럼 필터하지 않는다(`F5`, `ZS`, `MSA` 등 짧은 정규 이름 유지). 한글 별칭은 2자 이상 허용(`넷앱`).
+- **시드 측정(`data/seeds/lexicon/core.json`, 75개)**: 상위 제안 2건(`NetApp_Cluster`, `NetApp_E_EF` → `NetApp`) → 3건. 새 링크 `SKE_K8S → Kubernetes`(`k8s`). 안전장치를 꺼도(짧은 별칭 필터, 모호성 필터 모두) 이 시드의 결과는 같아 시드 기준 의심 사례는 없다. 안전장치는 시드가 아니라 단위 테스트의 합성 사례(`db`/`go`/`1234`, 두 컴포넌트가 가진 같은 별칭 등)로 검증한다.
+
+**LLM 상하위 제안기**
+- 새 모듈 `llm_broader.py`(`LLMBroaderProposer`, `BroaderContext`, `build_broader_prompt`, `parse_broader_response`). 이스케이프 도우미는 분야 단계의 `_json_line`(기존 `_data_line`에서 추출)을 공유한다. 프롬프트의 JSON 객체는 `{domain, components:[{component, variants}], candidates:[{name, variants}]}`.
+- **예산은 분야 단계와 합산**한다. `generate_proposals`가 앞 단계의 `calls`·`elapsed`를 `calls_used`·`elapsed_used`로 넘기고, 앞 단계가 `unavailable`이면 `prior_unavailable`로 호출 없이 건너뛴다. 이유: 운영자가 지정한 `ONTOLOGY_LLM_MAX_CALLS`는 비용 상한이므로 단계를 늘려도 한 번의 실행이 넘으면 안 된다. 별도 예산은 두지 않았다.
+- **물어본 기록 인코딩**: PK `(subject, prompt_version)`에 분야가 없으므로 prompt_version을 `broader-v1:<분야 키>`로 저장한다(`prompt_version`은 VARCHAR(64)이므로 분야 키가 53자를 넘으면 그 분야를 건너뜀). 읽을 때는 `prompt_version LIKE 'broader-v1:%'`(autoescape)로 읽어 `(subject, domain)` 집합으로 만든다. 한 컴포넌트가 여러 분야에서 확정된 경우 분야마다 따로 묻고 기록한다.
+- **구성**: `generate_proposals`는 `domain_scoped` 속성이 있는 제안기에 대해 1단계 읽기 세션에서 `load_context`(확정 분야 구성원, 열린 상위 제안 대상, 확정된 상위 관계, 물어본 기록)를 부른다. 이 컨텍스트는 읽는 시점 스냅숏이므로 같은 실행에서 확정된 분야는 반영되지 않는다.
+- **후보 200개 제한**: 분야 구성원이 200개를 넘으면 배치의 이름·변형어와 토큰을 공유하는 후보를 우선, 그다음 casefold 이름순으로 200개(결정적). 모델이 그 목록 밖(분야에는 있지만 이 프롬프트에는 없는) 이름을 답하면 폐기한다.
+- **사이클**: 확정된 상위 관계만 본다. 후보 선택 후 `subject`가 `parent`의 확정 조상 사슬에 있으면 제안하지 않고 `skipped_cycle`, 기록은 `discarded`. 같은 실행 안의 두 LLM 제안끼리는 검사하지 않는다(확정 시점 검사가 막는다).
+- **보고서**: 분야 단계의 `llm` 딕셔너리는 키가 그대로이고(기존 정확 일치 테스트 유지), 상하위 단계가 구성되었을 때만 `llm.broader`가 추가된다. dry-run은 `{"skipped_dry_run": true}` 그대로.
+- 실제 LLM 호출은 하지 않았다(가짜 클라이언트만).

@@ -1,4 +1,4 @@
-"""Operator CLI: python -m app.ontology_review.cli generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add|remove|list
+"""Operator CLI: python -m app.ontology_review.cli generate [--dry-run] [--no-llm|--llm] [--no-llm-broader] [--retry-llm] | experts add|remove|list
 | project [--dry-run] [--yes] [--allow-large-removal] | verify [--strict].
 
 Exit codes: 0 ok, 1 error (message on stderr), 2 usage (argparse), 3 projection lock busy (nothing written),
@@ -38,6 +38,9 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--llm", dest="llm", action="store_const", const=True,
                     help="use the LLM proposer (the default when ONTOLOGY_LLM_ENABLED is on; cannot enable a "
                          "disabled flag)")
+    g.add_argument("--no-llm-broader", dest="no_llm_broader", action="store_true",
+                   help="skip only the LLM broader (parent) stage; the domain LLM stage still follows the flags "
+                        "(--no-llm skips both)")
     pj = sub.add_parser("project", help="project confirmed facts onto Neo4j (needs ONTOLOGY_PROJECT_ENABLED)")
     pj.add_argument("--dry-run", action="store_true", help="count what would change; read-only, allowed while the flag is off")
     pj.add_argument("--yes", action="store_true", help="apply the plan (without it: print targets and plan, exit 2)")
@@ -66,10 +69,11 @@ def _default_actor() -> str:
         return "cli"
 
 
-def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = False) -> None:
+def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = False,
+                  no_llm_broader: bool = False) -> None:
     from app.settings import get_settings
 
-    proposers = build_proposers(get_settings(), use_llm=llm)
+    proposers = build_proposers(get_settings(), use_llm=llm, use_llm_broader=False if no_llm_broader else None)
     with session_scope() as s:
         rep = generate_proposals(s, proposers, dry_run=dry_run, retry_llm=retry_llm)
     d = asdict(rep)
@@ -78,7 +82,10 @@ def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = F
     head = "[dry-run] " if dry_run else ""
     line = head + " ".join(f"{k}={v}" for k, v in d.items()) + f"  per_domain: {per}"
     if llm_stats is not None:  # only when the LLM stage was configured
+        broader = llm_stats.pop("broader", None)
         line += "  llm: " + " ".join(f"{k}={v}" for k, v in sorted(llm_stats.items()))
+        if broader is not None:
+            line += "  broader: " + " ".join(f"{k}={v}" for k, v in sorted(broader.items()))
     print(line)
 
 
@@ -165,7 +172,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "generate":
-            _cmd_generate(args.dry_run, args.llm, args.retry_llm)
+            _cmd_generate(args.dry_run, args.llm, args.retry_llm, args.no_llm_broader)
         elif args.cmd == "project":
             return _cmd_project(args.dry_run, args.yes, args.allow_large_removal)
         elif args.cmd == "verify":
