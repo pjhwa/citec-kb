@@ -61,6 +61,11 @@ class Settings(BaseSettings):
     # Dev mock OIDC IdP at /v1/mock-idp (None = enable when APP_ENV=dev|local|test)
     mock_oidc_enabled: bool | None = Field(default=None, alias="MOCK_OIDC_ENABLED")
 
+    # Ontology expert review (docs/ONTOLOGY_REVIEW.md). Off = every /v1/ontology/* route is 404.
+    ontology_review_enabled: bool = Field(default=False, alias="ONTOLOGY_REVIEW_ENABLED")
+    # On = an admin who is not on a domain's roster may still give verdicts (recorded acted_as_admin).
+    ontology_admin_override: bool = Field(default=False, alias="ONTOLOGY_ADMIN_OVERRIDE")
+
     database_url: str = Field(
         default="postgresql+psycopg://citec:citec@localhost:5433/citec_knowledge",
         alias="DATABASE_URL",
