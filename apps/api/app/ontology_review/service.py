@@ -7,13 +7,15 @@ consumption, status changes).
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
 from sqlalchemy import Integer, case, cast, func, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DataError, IntegrityError, StatementError
 
 from app.db.models import (
     LexiconTerm,
@@ -30,7 +32,19 @@ KINDS = ("component_domain", "component_broader")
 STATUSES = ("proposed", "confirmed", "rejected", "revoked", "superseded")
 SORTS = ("recent", "mentions")
 _MAX_LIMIT = 500
+# Advisory-lock names. Postgres hashtext() values on PG16 (a DB test pins them and checks they differ
+# from each other and from the other advisory keys in the codebase):
+#   hashtext('ontology_review.confirm')  = 1597595853
+#   hashtext('ontology_review.generate') = 486951231   (taken in proposers.generate_proposals)
 _BROADER_LOCK_NAME = "ontology_review.confirm"
+
+# Column sizes (see migration 0027) + rationale cap. Longer input is a 400, never a DB DataError.
+_MAX_ID = 64
+_MAX_NAME = 256  # subject / value / final_value
+_MAX_DOMAIN = 64
+_MAX_PRINCIPAL = 128  # principal_name / decided_by / added_by / proposed_by / actor
+_MAX_AUTH_VIA = 16
+_MAX_RATIONALE = 4000
 
 # verdict -> (allowed source statuses, resulting status). `superseded` is never reached by a verdict:
 # it is applied by the service to the previous confirmed parent of the same subject (component_broader).
@@ -40,7 +54,7 @@ _TRANSITIONS: dict[str, tuple[frozenset[str], str]] = {
     "reject": (frozenset({"proposed"}), "rejected"),
     "revoke": (frozenset({"confirmed"}), "revoked"),
 }
-_RATIONALE_REQUIRED = frozenset({"reject", "modify"})
+_RATIONALE_REQUIRED = frozenset({"reject", "modify", "revoke"})
 
 
 class OntologyError(Exception):
@@ -60,13 +74,59 @@ def _iso(d: Optional[datetime]) -> Optional[str]:
     return d.isoformat() if d else None
 
 
-def _norm_name(name: Optional[str]) -> str:
-    return " ".join((name or "").split()).casefold()
+def normalize_name(name: Optional[str]) -> str:
+    """The one name normalizer: NFC, whitespace runs -> single space, strip, casefold.
+
+    Used for expert roster keys, nonce actor binding and authz roster matching.
+    """
+    s = unicodedata.normalize("NFC", name or "")
+    s = " ".join(s.split())
+    return unicodedata.normalize("NFC", s.casefold())
 
 
-def _clean(value: Optional[str]) -> Optional[str]:
-    v = (value or "").strip()
+def _clean(value: Any, field: str, max_len: int, *, multiline: bool = False) -> Optional[str]:
+    """Validate + strip one text input. None/blank -> None; wrong type, overlong, NUL/control chars,
+    lone surrogates -> OntologyError(400)."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise OntologyError(400, f"{field} must be a string")
+    v = value.strip()
+    try:
+        v.encode("utf-8")
+    except UnicodeEncodeError:
+        raise OntologyError(400, f"{field} contains invalid characters") from None
+    for ch in v:
+        if unicodedata.category(ch) == "Cc" and not (multiline and ch in "\n\r\t"):
+            raise OntologyError(400, f"{field} contains control characters")
+    if len(v) > max_len:
+        raise OntologyError(400, f"{field} is too long (max {max_len})")
     return v or None
+
+
+def _ident(value: Any, field: str) -> str:
+    v = _clean(value, field, _MAX_ID)
+    if not v:
+        raise OntologyError(400, f"{field} is required")
+    return v
+
+
+def _guard(fn):
+    """Safety net: a DB data error caused by odd input becomes OntologyError(400) instead of a 500."""
+
+    @functools.wraps(fn)
+    def wrapper(*a, **kw):
+        try:
+            return fn(*a, **kw)
+        except OntologyError:
+            raise
+        except (DataError, StatementError) as e:
+            if isinstance(e, StatementError) and not isinstance(e, DataError) and not isinstance(
+                    e.orig, (ValueError, UnicodeError)):
+                raise
+            raise OntologyError(400, "invalid input") from e
+
+    return wrapper
 
 
 def fingerprint(kind: str, subject: str, value: str, evidence: dict[str, Any]) -> str:
@@ -82,7 +142,7 @@ def _proposal_dict(p: OntologyProposal) -> dict[str, Any]:
         "id": p.id, "kind": p.kind, "subject": p.subject, "value": p.value, "domain_key": p.domain_key,
         "status": p.status, "proposer_kind": p.proposer_kind, "proposer_detail": p.proposer_detail or {},
         "confidence": p.confidence, "evidence": p.evidence or {}, "fingerprint": p.fingerprint,
-        "current_value": p.current_value, "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
+        "current_value": p.current_value, "superseded_by": p.superseded_by, "created_at": _iso(p.created_at), "updated_at": _iso(p.updated_at),
     }
 
 
@@ -103,26 +163,29 @@ def _expert_dict(e: OntologyExpert) -> dict[str, Any]:
 
 # ---------------------------------------------------------------- reads
 
+@_guard
 def list_domains() -> list[dict[str, Any]]:
     with session_scope() as s:
         rows = s.scalars(select(OntologyDomain).order_by(OntologyDomain.sort_order, OntologyDomain.key)).all()
         return [{"key": d.key, "label": d.label, "sort_order": d.sort_order, "active": d.active} for d in rows]
 
 
+@_guard
 def list_proposals(
     domain: Optional[str] = None, status: Optional[str] = None, kind: Optional[str] = None,
     sort: str = "recent", limit: int = 50, offset: int = 0,
 ) -> dict[str, Any]:
-    if kind is not None and kind not in KINDS:
-        raise OntologyError(400, f"unknown kind {kind!r}")
-    if status is not None and status not in STATUSES:
-        raise OntologyError(400, f"unknown status {status!r}")
-    if sort not in SORTS:
-        raise OntologyError(400, f"unknown sort {sort!r}")
-    if not isinstance(limit, int) or not 1 <= limit <= _MAX_LIMIT:
-        raise OntologyError(400, f"limit must be 1..{_MAX_LIMIT}")
-    if not isinstance(offset, int) or offset < 0:
-        raise OntologyError(400, "offset must be >= 0")
+    domain = _clean(domain, "domain", _MAX_DOMAIN)
+    if kind is not None and (not isinstance(kind, str) or kind not in KINDS):
+        raise OntologyError(400, "unknown kind")
+    if status is not None and (not isinstance(status, str) or status not in STATUSES):
+        raise OntologyError(400, "unknown status")
+    if not isinstance(sort, str) or sort not in SORTS:
+        raise OntologyError(400, "unknown sort")
+    if isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= _MAX_LIMIT:
+        raise OntologyError(400, f"limit must be an integer 1..{_MAX_LIMIT}")
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise OntologyError(400, "offset must be an integer >= 0")
     conds = []
     if domain is not None:
         conds.append(OntologyProposal.domain_key == domain)
@@ -137,12 +200,16 @@ def list_proposals(
     else:
         order = [OntologyProposal.created_at.desc(), OntologyProposal.id]
     with session_scope() as s:
+        if domain is not None and s.get(OntologyDomain, domain) is None:
+            raise OntologyError(404, "unknown domain")
         total = s.scalar(select(func.count()).select_from(OntologyProposal).where(*conds))
         rows = s.scalars(select(OntologyProposal).where(*conds).order_by(*order).limit(limit).offset(offset)).all()
         return {"items": [_proposal_dict(p) for p in rows], "total": total, "limit": limit, "offset": offset}
 
 
+@_guard
 def get_proposal(proposal_id: str) -> dict[str, Any]:
+    proposal_id = _ident(proposal_id, "proposal_id")
     with session_scope() as s:
         p = s.get(OntologyProposal, proposal_id)
         if not p:
@@ -156,6 +223,7 @@ def get_proposal(proposal_id: str) -> dict[str, Any]:
         return out
 
 
+@_guard
 def confirmed_state() -> list[dict[str, Any]]:
     """Current confirmed facts: status='confirmed' proposals with value = COALESCE(current_value, value)."""
     with session_scope() as s:
@@ -170,6 +238,7 @@ def confirmed_state() -> list[dict[str, Any]]:
                  "proposal_id": r.id} for r in rows]
 
 
+@_guard
 def metrics() -> dict[str, Any]:
     with session_scope() as s:
         domains = s.scalars(select(OntologyDomain).order_by(OntologyDomain.sort_order, OntologyDomain.key)).all()
@@ -196,8 +265,10 @@ def metrics() -> dict[str, Any]:
 
 # ---------------------------------------------------------------- nonce
 
+@_guard
 def issue_nonce(proposal_id: str, actor: str) -> dict[str, Any]:
-    actor_name = _clean(actor)
+    proposal_id = _ident(proposal_id, "proposal_id")
+    actor_name = _clean(actor, "actor", _MAX_PRINCIPAL)
     if not actor_name:
         raise OntologyError(400, "actor is required")
     with session_scope() as s:
@@ -217,7 +288,7 @@ def _consume_nonce(s, proposal_id: str, nonce: Optional[str], actor: str) -> Ont
     """Single-use, unexpired, scoped to this proposal and to the actor it was issued to."""
     n = s.get(OntologyNonce, nonce, with_for_update=True) if nonce else None
     if (not n or n.proposal_id != proposal_id or n.used_at is not None or n.expires_at < _now()
-            or _norm_name(n.issued_to) != _norm_name(actor)):
+            or normalize_name(n.issued_to) != normalize_name(actor)):
         raise OntologyError(403, "invalid, expired or already used nonce")
     n.used_at = _now()
     return n
@@ -250,20 +321,24 @@ def _assert_no_cycle(s, subject: str, new_parent: str) -> None:
         cur = parents.get(cur)
 
 
+@_guard
 def record_verdict(
     proposal_id: str, verdict: str, *, final_value: Optional[str] = None, rationale: Optional[str] = None,
     decided_by: str, auth_via: str, nonce: Optional[str], acted_as_admin: bool = False,
 ) -> dict[str, Any]:
     if verdict not in _TRANSITIONS:
         raise OntologyError(400, f"unknown verdict {verdict!r}")
-    decided_by = _clean(decided_by) or ""
-    auth_via = _clean(auth_via) or ""
+    proposal_id = _ident(proposal_id, "proposal_id")
+    decided_by = _clean(decided_by, "decided_by", _MAX_PRINCIPAL) or ""
+    auth_via = _clean(auth_via, "auth_via", _MAX_AUTH_VIA) or ""
+    if nonce is not None:
+        nonce = _clean(nonce, "nonce", _MAX_ID)
     if not decided_by:
         raise OntologyError(400, "decided_by is required")
     if not auth_via:
         raise OntologyError(400, "auth_via is required")
-    rationale = _clean(rationale)
-    final_value = _clean(final_value)
+    rationale = _clean(rationale, "rationale", _MAX_RATIONALE, multiline=True)
+    final_value = _clean(final_value, "final_value", _MAX_NAME)
     if verdict in _RATIONALE_REQUIRED and not rationale:
         raise OntologyError(400, f"rationale is required for {verdict}")
     if verdict == "modify" and not final_value:
@@ -287,6 +362,8 @@ def record_verdict(
         if verdict == "modify":
             if p.kind != "component_broader":
                 raise OntologyError(422, "modify is only possible for component_broader")
+            if final_value == p.value:
+                raise OntologyError(422, "modify with final_value equal to the proposed value is no change; use confirm")
             if final_value == p.subject or final_value not in _domain_components(s, p.domain_key):
                 raise OntologyError(
                     422, f"final_value must be an existing component of domain {p.domain_key!r} other than the subject")
@@ -302,6 +379,7 @@ def record_verdict(
                 .order_by(OntologyProposal.id).with_for_update()).all()
             for o in old:
                 o.status = "superseded"
+                o.superseded_by = p.id
                 superseded.append(o.id)
             s.flush()  # free the open-proposal slots before p becomes confirmed
 
@@ -318,13 +396,16 @@ def record_verdict(
 
 # ---------------------------------------------------------------- human proposal
 
+@_guard
 def create_human_proposal(
     kind: str, subject: str, value: str, domain_key: str, rationale: str, proposed_by: str,
 ) -> dict[str, Any]:
-    if kind not in KINDS:
-        raise OntologyError(400, f"unknown kind {kind!r}")
-    subject, value, domain_key = _clean(subject), _clean(value), _clean(domain_key)
-    rationale, proposed_by = _clean(rationale), _clean(proposed_by)
+    if not isinstance(kind, str) or kind not in KINDS:
+        raise OntologyError(400, "unknown kind")
+    subject, value = _clean(subject, "subject", _MAX_NAME), _clean(value, "value", _MAX_NAME)
+    domain_key = _clean(domain_key, "domain_key", _MAX_DOMAIN)
+    rationale = _clean(rationale, "rationale", _MAX_RATIONALE, multiline=True)
+    proposed_by = _clean(proposed_by, "proposed_by", _MAX_PRINCIPAL)
     if not subject or not value or not domain_key:
         raise OntologyError(400, "subject, value and domain_key are required")
     if not rationale:
@@ -359,39 +440,53 @@ def create_human_proposal(
 
 # ---------------------------------------------------------------- experts
 
-def _find_expert(s, domain_key: str, name: str) -> Optional[OntologyExpert]:
+def _find_expert(s, domain_key: str, key: str) -> Optional[OntologyExpert]:
     return s.scalar(select(OntologyExpert).where(
-        OntologyExpert.domain_key == domain_key,
-        func.lower(OntologyExpert.principal_name) == name.casefold()))
+        OntologyExpert.domain_key == domain_key, OntologyExpert.principal_key == key))
 
 
+def _expert_inputs(domain_key: Any, principal_name: Any) -> tuple[str, str, str]:
+    dom = _clean(domain_key, "domain_key", _MAX_DOMAIN)
+    name = _clean(principal_name, "principal_name", _MAX_PRINCIPAL)
+    if not dom or not name:
+        raise OntologyError(400, "domain_key and principal_name are required")
+    return dom, name, normalize_name(name)
+
+
+@_guard
 def add_expert(domain_key: str, principal_name: str, added_by: str) -> dict[str, Any]:
-    name, by = _clean(principal_name), _clean(added_by)
-    if not name or not by:
-        raise OntologyError(400, "principal_name and added_by are required")
+    """Register (or reactivate) an expert. The roster key is normalize_name(principal_name): an already
+    active expert with the same key is returned unchanged; an inactive one is reactivated (same row)."""
+    dom, name, key = _expert_inputs(domain_key, principal_name)
+    by = _clean(added_by, "added_by", _MAX_PRINCIPAL)
+    if not by:
+        raise OntologyError(400, "added_by is required")
     with session_scope() as s:
-        if not s.get(OntologyDomain, domain_key):
-            raise OntologyError(404, f"domain {domain_key!r} not found")
-        e = _find_expert(s, domain_key, name)
-        if e is not None:
-            if e.active:
-                raise OntologyError(409, "expert already registered for this domain")
-            e.active, e.added_by, e.added_at = True, by, _now()
-        else:
-            e = OntologyExpert(domain_key=domain_key, principal_name=name, added_by=by)
-            s.add(e)
-        try:
-            s.flush()
-        except IntegrityError as ex:
-            raise OntologyError(409, "expert already registered for this domain") from ex
+        if not s.get(OntologyDomain, dom):
+            raise OntologyError(404, f"domain {dom!r} not found")
+        e = _find_expert(s, dom, key)
+        if e is None:
+            try:
+                with s.begin_nested():
+                    e = OntologyExpert(domain_key=dom, principal_name=name, principal_key=key, added_by=by)
+                    s.add(e)
+                    s.flush()
+            except IntegrityError:  # lost a race with a concurrent add of the same key
+                e = _find_expert(s, dom, key)
+                if e is None:
+                    raise
+        if not e.active:
+            e.active, e.principal_name, e.added_by, e.added_at = True, name, by, _now()
+        s.flush()
         return _expert_dict(e)
 
 
+@_guard
 def remove_expert(domain_key: str, principal_name: str) -> dict[str, Any]:
-    """Soft delete: active=false (history stays)."""
-    name = _clean(principal_name)
+    """Soft delete: active=false (history stays). Unknown or already inactive -> 404."""
+    dom, _name, key = _expert_inputs(domain_key, principal_name)
     with session_scope() as s:
-        e = _find_expert(s, domain_key, name) if name else None
+        e = _find_expert(s, dom, key)
         if e is None or not e.active:
             raise OntologyError(404, "active expert not found")
         e.active = False
@@ -399,8 +494,10 @@ def remove_expert(domain_key: str, principal_name: str) -> dict[str, Any]:
         return _expert_dict(e)
 
 
+@_guard
 def list_experts(domain_key: Optional[str] = None, include_inactive: bool = False) -> list[dict[str, Any]]:
-    q = select(OntologyExpert).order_by(OntologyExpert.domain_key, func.lower(OntologyExpert.principal_name))
+    domain_key = _clean(domain_key, "domain_key", _MAX_DOMAIN)
+    q = select(OntologyExpert).order_by(OntologyExpert.domain_key, OntologyExpert.principal_key)
     if domain_key is not None:
         q = q.where(OntologyExpert.domain_key == domain_key)
     if not include_inactive:

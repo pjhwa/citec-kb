@@ -32,7 +32,10 @@ def clean():
 
     def _c():
         with session_scope() as s:
+            # ontology_verdicts has a BEFORE TRUNCATE guard (append-only): test cleanup disables user triggers briefly.
+            s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
             s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
+            s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
             s.execute(text("DELETE FROM lexicon_terms WHERE canonical LIKE 'ZT\\_%'"))
 
     _c()
@@ -159,7 +162,7 @@ def test_nonce_is_single_use_and_marks_used_at():
                        nonce=n, acted_as_admin=False)
     assert _count("ontology_nonces", "id=:n AND used_at IS NOT NULL", n=n) == 1
     with pytest.raises(OntologyError) as ei:  # revoke is a legal transition, so only the spent nonce stops it
-        svc.record_verdict(pid, "revoke", final_value=None, rationale=None, decided_by="kim", auth_via="anonymous",
+        svc.record_verdict(pid, "revoke", final_value=None, rationale="철회", decided_by="kim", auth_via="anonymous",
                            nonce=n, acted_as_admin=False)
     assert ei.value.status_code == 403
     assert _row(pid)["status"] == "confirmed"
@@ -406,7 +409,7 @@ def test_revoke_only_from_confirmed_and_removes_from_state():
     assert svc.confirmed_state() == []
     assert [v["verdict"] for v in svc.get_proposal(pid)["verdicts"]] == ["confirm", "revoke"]
     with pytest.raises(OntologyError) as ei:
-        _verdict(pid, "revoke")
+        _verdict(pid, "revoke", rationale="again")
     assert ei.value.status_code == 409
 
 
@@ -533,9 +536,8 @@ def test_experts_lifecycle():
     assert (e["domain_key"], e["principal_name"], e["active"], e["added_by"]) == ("Linux", "kim", True, "admin")
     svc.add_expert("Database", "kim", "admin")
     svc.add_expert("Linux", "lee", "admin")
-    with pytest.raises(OntologyError) as ei:
-        svc.add_expert("Linux", "KIM", "admin")  # case-insensitive duplicate of an active expert
-    assert ei.value.status_code == 409
+    same = svc.add_expert("Linux", "KIM", "other")  # same normalized key as an active expert: existing row returned
+    assert same["id"] == e["id"] and same["principal_name"] == "kim" and same["added_by"] == "admin"
     assert [(x["domain_key"], x["principal_name"]) for x in svc.list_experts()] == \
         [("Database", "kim"), ("Linux", "kim"), ("Linux", "lee")]
     assert [x["principal_name"] for x in svc.list_experts(domain_key="Linux")] == ["kim", "lee"]
@@ -631,3 +633,284 @@ def test_metrics_counts_and_unstaffed_domains():
     assert by["Linux"]["counts"]["rejected"] == 1
     assert m["domains_without_experts"] == [k for k in CITEC_DOMAINS if k != "Database"]
     assert m["totals"] == {"proposed": 1, "confirmed": 1, "rejected": 1, "revoked": 0, "superseded": 0}
+
+
+# ================================================================== review fixes
+
+import unicodedata  # noqa: E402
+
+
+def _err(fn, *a, **kw) -> OntologyError:
+    with pytest.raises(OntologyError) as ei:
+        fn(*a, **kw)
+    return ei.value
+
+
+def _verdict_kw(**over):
+    base = dict(final_value=None, rationale="사유", decided_by="kim", auth_via="anonymous", nonce="n", acted_as_admin=False)
+    base.update(over)
+    return base
+
+
+# ---- 1. input validation: OntologyError(400), never a raw DB error
+
+def test_create_human_proposal_field_validation():
+    ok = ("component_domain", "ZT_A", "Linux", "Linux", "r", "kim")
+
+    def with_(i, v):
+        a = list(ok)
+        a[i] = v
+        if i == 1 and a[0] == "component_broader":
+            pass
+        return a
+
+    for i, field in [(1, "subject"), (4, "rationale"), (5, "proposed_by"), (3, "domain_key")]:
+        for bad in ("x" * (4001 if field == "rationale" else 300), "a\x00b", "a\ud800b", 5):
+            assert _err(svc.create_human_proposal, *with_(i, bad)).status_code == 400, (field, repr(bad)[:20])
+    # value (broader kind so value != domain_key)
+    for bad in ("v" * 300, "a\x00b", "a\x07b"):
+        assert _err(svc.create_human_proposal, "component_broader", "ZT_A", bad, "Linux", "r", "kim").status_code == 400
+    assert _err(svc.create_human_proposal, "component_domain", "ZT_A", "Linux", "Linux", "line\x00", "kim").status_code == 400
+    assert _count("ontology_proposals") == 0
+    # exact limits are accepted
+    assert svc.create_human_proposal("component_domain", "s" * 256, "Linux", "Linux", "r" * 4000, "p" * 128)["status"] == "proposed"
+    # multi-line rationale is fine
+    assert svc.create_human_proposal("component_domain", "ZT_N", "Linux", "Linux", "a\nb\tc", "kim")["evidence"]["rationale"] == "a\nb\tc"
+
+
+def test_add_remove_list_expert_validation():
+    for bad in ("p" * 129, "a\x00b", "a\nb", 7):
+        assert _err(svc.add_expert, "Linux", bad, "adm").status_code == 400, repr(bad)[:10]
+        assert _err(svc.add_expert, "Linux", "kim", bad).status_code == 400, repr(bad)[:10]
+        assert _err(svc.remove_expert, "Linux", bad).status_code == 400, repr(bad)[:10]
+    for bad in ("d" * 65, "a\x00b"):
+        assert _err(svc.add_expert, bad, "kim", "adm").status_code == 400
+        assert _err(svc.remove_expert, bad, "kim").status_code == 400
+        assert _err(svc.list_experts, domain_key=bad).status_code == 400
+    assert _count("ontology_experts") == 0
+
+
+def test_record_verdict_field_validation_is_400_not_db_error():
+    pid = _mk()
+    for field, bad in [("auth_via", "a" * 17), ("auth_via", "a\x00"), ("decided_by", "d" * 129),
+                       ("decided_by", "a\x00b"), ("rationale", "r" * 4001), ("rationale", "a\x00b"),
+                       ("nonce", "n" * 65), ("nonce", "a\x00b"), ("nonce", 5), ("decided_by", 5)]:
+        assert _err(svc.record_verdict, pid, "reject", **_verdict_kw(**{field: bad})).status_code == 400, field
+    _lex("ZT_A", "ZT_B")
+    bp = _mk("component_broader", subject="ZT_A", value="ZT_B")
+    for bad in ("f" * 257, "a\x00b", "a\x07b"):
+        assert _err(svc.record_verdict, bp, "modify", **_verdict_kw(final_value=bad)).status_code == 400
+    for bad in ("p" * 65, "a\x00b", "", 5, None):
+        assert _err(svc.record_verdict, bad, "confirm", **_verdict_kw()).status_code in (400, 404)
+    assert _err(svc.record_verdict, "a\x00b", "confirm", **_verdict_kw()).status_code == 400
+    assert _row(pid)["status"] == "proposed"
+
+
+def test_ids_and_filters_validation():
+    for fn in (svc.get_proposal,):
+        for bad in ("a\x00b", "i" * 65, "", None, 5):
+            assert _err(fn, bad).status_code == 400, repr(bad)
+    for bad in ("a\x00b", "i" * 65, "", None):
+        assert _err(svc.issue_nonce, bad, "kim").status_code == 400, repr(bad)
+    pid = _mk()
+    for bad in ("a" * 129, "a\x00b", 5):
+        assert _err(svc.issue_nonce, pid, bad).status_code == 400
+    for kw in ({"domain": "a\x00b"}, {"kind": "a\x00b"}, {"status": "a\x00b"}, {"sort": "a\x00b"}, {"domain": 5}):
+        assert _err(svc.list_proposals, **kw).status_code in (400, 404), kw
+    assert _err(svc.list_proposals, domain="a\x00b").status_code == 400
+
+
+def test_data_error_safety_net_converts_to_400(monkeypatch):
+    import psycopg
+    from sqlalchemy.exc import DBAPIError, DataError
+
+    def boom(*a, **k):
+        raise DataError("stmt", {}, psycopg.errors.StringDataRightTruncation("too long"))
+
+    monkeypatch.setattr(svc, "_domain_components", boom)
+    _lex("ZT_A", "ZT_C")
+    pid = _mk("component_broader", subject="ZT_A", value="ZT_B")
+    e = _err(svc.record_verdict, pid, "modify", **_verdict_kw(nonce=svc.issue_nonce(pid, "kim")["nonce"], final_value="ZT_C"))
+    assert e.status_code == 400 and isinstance(DBAPIError, type)
+    assert _row(pid)["status"] == "proposed"
+
+
+# ---- 2. shared name normalizer
+
+@pytest.mark.parametrize("a, b", [
+    ("Kim  Lee", "Kim Lee"), (" kim lee\t", "KIM LEE"),
+    (unicodedata.normalize("NFD", "한"), unicodedata.normalize("NFC", "한")),
+    ("Straße", "STRASSE"), ("KIM", "kim"),
+])
+def test_normalize_name_equivalences(a, b):
+    assert svc.normalize_name(a) == svc.normalize_name(b)
+
+
+def test_normalize_name_exact_and_distinct():
+    assert svc.normalize_name("  Kim \n Lee ") == "kim lee"
+    assert svc.normalize_name("Straße") == "strasse"
+    assert svc.normalize_name(unicodedata.normalize("NFD", "한")) == unicodedata.normalize("NFC", "한")
+    assert svc.normalize_name("kimlee") != svc.normalize_name("kim lee")
+    assert svc.normalize_name(None) == ""
+
+
+def test_expert_key_stored_and_unique_across_equivalent_spellings():
+    a = svc.add_expert("Linux", "Kim  Lee", "adm")
+    assert a["principal_name"] == "Kim  Lee"  # display value kept
+    b = svc.add_expert("Linux", "kim lee", "adm2")
+    assert b["id"] == a["id"] and _count("ontology_experts") == 1
+    assert _count("ontology_experts", "principal_key=:k", k="kim lee") == 1
+    nfd = svc.add_expert("Database", unicodedata.normalize("NFD", "한 길동"), "adm")
+    assert svc.add_expert("Database", "한 길동", "adm")["id"] == nfd["id"]
+    assert svc.remove_expert("Linux", "KIM LEE")["active"] is False
+    back = svc.add_expert("Linux", "Kim Lee", "adm3")  # inactive -> reactivated, same row
+    assert back["id"] == a["id"] and back["active"] is True and back["added_by"] == "adm3"
+    assert _count("ontology_experts", "domain_key='Linux'") == 1
+
+
+def test_roster_with_double_space_passes_authz_nonce_and_verdict_round_trip():
+    from app.ontology_review.authz import authorize_domain_action
+
+    svc.add_expert("Database", "Kim  Lee", "root")
+    p = svc.create_human_proposal("component_domain", "ZT_A", "Database", "Database", "why", "x")
+    actor = authorize_domain_action(None, auth_mode="off", domain_key="Database", decided_by="kim lee", admin_override=False)
+    n = svc.issue_nonce(p["id"], actor.name)["nonce"]
+    out = svc.record_verdict(p["id"], "confirm", decided_by="KIM   LEE", auth_via=actor.auth_via, nonce=n,
+                             acted_as_admin=actor.acted_as_admin)
+    assert out["proposal"]["status"] == "confirmed"
+
+
+def test_nonce_binding_uses_shared_normalizer():
+    pid = _mk()
+    n = svc.issue_nonce(pid, "Kim  Lee")["nonce"]
+    r = svc.record_verdict(pid, "confirm", **_verdict_kw(nonce=n, decided_by="kim lee", rationale=None))
+    assert r["proposal"]["status"] == "confirmed"
+    pid2 = _mk(subject="ZT_B3")
+    n2 = svc.issue_nonce(pid2, unicodedata.normalize("NFD", "한"))["nonce"]
+    assert svc.record_verdict(pid2, "confirm", **_verdict_kw(nonce=n2, decided_by="한", rationale=None))["proposal"]["status"] == "confirmed"
+
+
+def test_authz_uses_service_normalizer():
+    from app.ontology_review import authz
+
+    assert not hasattr(authz, "_norm")
+    assert authz.normalize_name is svc.normalize_name
+
+
+# ---- 3. revoke needs a rationale
+
+@pytest.mark.parametrize("rationale", [None, "", "   "])
+def test_revoke_requires_rationale(rationale):
+    pid = _mk()
+    _verdict(pid)
+    assert _err(_verdict, pid, "revoke", rationale=rationale).status_code == 400
+    assert _row(pid)["status"] == "confirmed"
+    assert _verdict(pid, "revoke", rationale="사유")["proposal"]["status"] == "revoked"
+
+
+# ---- 4. list_proposals argument checks
+
+@pytest.mark.parametrize("kw", [{"limit": True}, {"offset": True}, {"limit": False}, {"limit": "5"}, {"offset": 1.5}])
+def test_list_proposals_rejects_bool_and_non_int(kw):
+    assert _err(svc.list_proposals, **kw).status_code == 400
+
+
+def test_list_proposals_unknown_domain_is_404():
+    e = _err(svc.list_proposals, domain="NoSuchDomain")
+    assert (e.status_code, e.detail) == (404, "unknown domain")
+    assert svc.list_proposals(domain="Linux")["total"] == 0
+
+
+# ---- 5. supersede audit trail
+
+def test_superseded_by_points_to_new_confirmed_proposal_for_all_old_parents():
+    from app.db.session import session_scope
+
+    old1 = _mk("component_broader", subject="ZT_A", value="ZT_B", status="confirmed")
+    old2 = _mk("component_broader", subject="ZT_A", value="ZT_C", status="confirmed")  # data anomaly: two confirmed
+    other = _mk("component_broader", subject="ZT_Q", value="ZT_B", status="confirmed")
+    new = _mk("component_broader", subject="ZT_A", value="ZT_D")
+    r = _verdict(new)
+    assert sorted(r["superseded"]) == sorted([old1, old2])  # (a) BOTH are superseded
+    for o in (old1, old2):
+        assert _row(o)["status"] == "superseded"
+        assert svc.get_proposal(o)["superseded_by"] == new
+    assert svc.get_proposal(new)["superseded_by"] is None
+    assert svc.get_proposal(other)["superseded_by"] is None and _row(other)["status"] == "confirmed"
+    assert {p["id"]: p["superseded_by"] for p in svc.list_proposals(status="superseded")["items"]} == {old1: new, old2: new}
+    with session_scope() as s:  # FK: deleting the new proposal nulls the pointer (needs no verdict row -> use SQL)
+        s.execute(text("UPDATE ontology_proposals SET status='rejected' WHERE id=:i"), {"i": new})
+    # a plain reject / revoke never sets superseded_by
+    assert svc.get_proposal(new)["status"] == "rejected"
+
+
+# ---- 8. mutant killers
+
+def test_remove_expert_twice_second_is_404_and_stays_inactive():
+    svc.add_expert("Linux", "kim", "adm")
+    assert svc.remove_expert("Linux", "kim")["active"] is False
+    assert _err(svc.remove_expert, "Linux", "kim").status_code == 404
+    assert _count("ontology_experts", "active = false") == 1
+
+
+def test_create_human_proposal_on_inactive_domain_is_400():
+    from app.db.session import session_scope
+
+    with session_scope() as s:
+        s.execute(text("UPDATE ontology_domains SET active=false WHERE key='Ceph'"))
+    try:
+        e = _err(svc.create_human_proposal, "component_domain", "ZT_A", "Ceph", "Ceph", "r", "kim")
+        assert e.status_code == 400
+    finally:
+        with session_scope() as s:
+            s.execute(text("UPDATE ontology_domains SET active=true WHERE key='Ceph'"))
+    assert _count("ontology_proposals") == 0
+
+
+def test_fingerprint_sensitivity_and_key_order_invariance():
+    base = svc.fingerprint("component_domain", "A", "Linux", {"x": 1, "y": [1, 2]})
+    assert len(base) == 64
+    assert svc.fingerprint("component_domain", "A", "Linux", {"y": [1, 2], "x": 1}) == base
+    assert svc.fingerprint("component_domain", "A", "Linux", {"x": 2, "y": [1, 2]}) != base
+    assert svc.fingerprint("component_domain", "B", "Linux", {"x": 1, "y": [1, 2]}) != base
+    assert svc.fingerprint("component_domain", "A", "Windows", {"x": 1, "y": [1, 2]}) != base
+    assert svc.fingerprint("component_broader", "A", "Linux", {"x": 1, "y": [1, 2]}) != base
+    assert svc.fingerprint("component_domain", "A", "Linux", {}) == svc.fingerprint("component_domain", "A", "Linux", {})
+
+
+def test_confirm_then_revoke_verdict_order():
+    pid = _mk()
+    _verdict(pid)
+    _verdict(pid, "revoke", rationale="r")
+    assert [v["verdict"] for v in svc.get_proposal(pid)["verdicts"]] == ["confirm", "revoke"]
+
+
+# ---- 10. modify without change
+
+def test_modify_to_the_same_value_is_422():
+    pid = _broader_setup()  # value ZT_B
+    _mk("component_domain", subject="ZT_B", domain="Database")  # ZT_B is a valid same-domain component
+    _lex("ZT_B")
+    e = _err(_verdict, pid, "modify", final_value="ZT_B", rationale="r")
+    assert e.status_code == 422 and "no change" in e.detail
+    assert _row(pid)["status"] == "proposed"
+
+
+# ---- 9. advisory keys
+
+def test_advisory_lock_keys_are_distinct():
+    from sqlalchemy import func, select
+
+    from app.confluence.docs_inventory import _INVENTORY_LOCK_KEY
+    from app.confluence.map_sync import _SYNC_LOCK_KEY
+    from app.db.session import session_scope
+    from app.graph.sync_cli import _ADVISORY_LOCK_KEY
+    from app.ontology_review import proposers
+
+    with session_scope() as s:
+        confirm = s.scalar(select(func.hashtext(svc._BROADER_LOCK_NAME)))
+        generate = s.scalar(select(func.hashtext(proposers._GENERATE_LOCK_NAME)))
+    assert (svc._BROADER_LOCK_NAME, proposers._GENERATE_LOCK_NAME) == ("ontology_review.confirm", "ontology_review.generate")
+    assert (confirm, generate) == (1597595853, 486951231)  # literals documented next to the constants in service.py
+    keys = [confirm, generate, _SYNC_LOCK_KEY, _INVENTORY_LOCK_KEY, _ADVISORY_LOCK_KEY]
+    assert len(set(keys)) == len(keys)

@@ -25,7 +25,10 @@ from app.ontology_review.service import OntologyError  # noqa: E402
 def clean():
     def _c():
         with session_scope() as s:
+            # ontology_verdicts has a BEFORE TRUNCATE guard (append-only): test cleanup disables user triggers briefly.
+            s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
             s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
+            s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
 
     _c()
     yield

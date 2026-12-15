@@ -36,7 +36,10 @@ LEX = ("Oracle Gtest", "Oracle Gtest RAC")
 def clean():
     def _c():
         with session_scope() as s:
+            # ontology_verdicts has a BEFORE TRUNCATE guard (append-only): test cleanup disables user triggers briefly.
+            s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
             s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
+            s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
             s.execute(text("DELETE FROM lexicon_terms WHERE canonical = ANY(:n)"), {"n": list(LEX)})
             s.execute(text("DELETE FROM documents WHERE external_id LIKE 'GT-%'"))
             s.execute(text("UPDATE ontology_domains SET active = true"))

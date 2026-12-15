@@ -881,11 +881,12 @@ class OntologyExpert(Base):
     """분야 담당자 명단. 삭제 대신 active=false."""
 
     __tablename__ = "ontology_experts"
-    __table_args__ = (UniqueConstraint("domain_key", "principal_name", name="uq_ontology_expert"),)
+    __table_args__ = (UniqueConstraint("domain_key", "principal_key", name="uq_ontology_expert"),)
 
     id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
     domain_key: Mapped[str] = mapped_column(ForeignKey("ontology_domains.key"), nullable=False)
-    principal_name: Mapped[str] = mapped_column(String(128), nullable=False)
+    principal_name: Mapped[str] = mapped_column(String(128), nullable=False)  # display value
+    principal_key: Mapped[str] = mapped_column(String(512), nullable=False)  # normalize_name(principal_name)
     active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
     added_by: Mapped[str] = mapped_column(String(128), nullable=False)
     added_at: Mapped[datetime] = mapped_column(
@@ -923,6 +924,7 @@ class OntologyProposal(Base):
     evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
     fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     current_value: Mapped[Optional[str]] = mapped_column(String(256))
+    superseded_by: Mapped[Optional[str]] = mapped_column(ForeignKey("ontology_proposals.id", ondelete="SET NULL"))
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )

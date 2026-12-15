@@ -3,7 +3,7 @@
 Revision ID: 20261215_0027
 Revises: 20261114_0026
 
-New tables only. ontology_verdicts is immutable: a trigger rejects UPDATE and DELETE.
+New tables only. ontology_verdicts is immutable: triggers reject UPDATE, DELETE and TRUNCATE.
 ontology_domains is seeded with the 11 domain keys of app.frames.citec_taxonomy.CITEC_DOMAINS
 (hard-coded here so the migration never depends on app code; a test asserts they are equal).
 Downgrade drops trigger, function and tables (verdict history is lost).
@@ -44,11 +44,12 @@ def upgrade() -> None:
         "ontology_experts",
         sa.Column("id", sa.BigInteger, primary_key=True, autoincrement=True),
         sa.Column("domain_key", sa.String(64), sa.ForeignKey("ontology_domains.key"), nullable=False),
-        sa.Column("principal_name", sa.String(128), nullable=False),
+        sa.Column("principal_name", sa.String(128), nullable=False),  # display value
+        sa.Column("principal_key", sa.String(512), nullable=False),  # normalize_name(principal_name)
         sa.Column("active", sa.Boolean, nullable=False, server_default="true"),
         sa.Column("added_by", sa.String(128), nullable=False),
         sa.Column("added_at", sa.DateTime(**_TS), nullable=False, server_default=sa.func.now()),
-        sa.UniqueConstraint("domain_key", "principal_name", name="uq_ontology_expert"),
+        sa.UniqueConstraint("domain_key", "principal_key", name="uq_ontology_expert"),
     )
 
     op.create_table(
@@ -65,6 +66,8 @@ def upgrade() -> None:
         sa.Column("evidence", JSONB, nullable=False, server_default=sa.text("'{}'::jsonb")),
         sa.Column("fingerprint", sa.String(64), nullable=False),
         sa.Column("current_value", sa.String(256)),
+        # the proposal whose confirmation replaced this one (component_broader supersede audit trail)
+        sa.Column("superseded_by", sa.String(64), sa.ForeignKey("ontology_proposals.id", ondelete="SET NULL")),
         sa.Column("created_at", sa.DateTime(**_TS), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(**_TS), nullable=False, server_default=sa.func.now()),
         sa.CheckConstraint("kind IN ('component_domain','component_broader')", name="ck_ontology_proposals_kind"),
@@ -108,6 +111,10 @@ def upgrade() -> None:
         "CREATE TRIGGER trg_ontology_verdicts_immutable BEFORE UPDATE OR DELETE ON ontology_verdicts "
         "FOR EACH ROW EXECUTE FUNCTION ontology_verdicts_immutable()"
     )
+    op.execute(
+        "CREATE TRIGGER trg_ontology_verdicts_no_truncate BEFORE TRUNCATE ON ontology_verdicts "
+        "FOR EACH STATEMENT EXECUTE FUNCTION ontology_verdicts_immutable()"
+    )
 
     op.create_table(
         "ontology_nonces",
@@ -122,6 +129,7 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     op.drop_table("ontology_nonces")
+    op.execute("DROP TRIGGER IF EXISTS trg_ontology_verdicts_no_truncate ON ontology_verdicts")
     op.execute("DROP TRIGGER IF EXISTS trg_ontology_verdicts_immutable ON ontology_verdicts")
     op.drop_index("ix_ontology_verdicts_proposal", table_name="ontology_verdicts")
     op.drop_table("ontology_verdicts")

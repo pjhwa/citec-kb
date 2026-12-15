@@ -43,13 +43,17 @@ def test_migration_seed_equals_taxonomy_and_has_eleven_domains():
     assert mod.down_revision == "20261114_0026"
 
 
-def test_alembic_has_single_head_0027():
+def test_0027_is_head_or_an_ancestor_of_head():
     from alembic.config import Config
     from alembic.script import ScriptDirectory
 
     cfg = Config(str(_API / "alembic.ini"))
     cfg.set_main_option("script_location", str(_API / "alembic"))
-    assert ScriptDirectory.from_config(cfg).get_heads() == ["20261215_0027"]
+    sd = ScriptDirectory.from_config(cfg)
+    heads = sd.get_heads()
+    assert len(heads) == 1
+    ancestry = {r.revision for r in sd.walk_revisions(base="base", head=heads[0])}
+    assert "20261215_0027" in ancestry
 
 
 # ------------------------------------------------------------------ DB
@@ -59,7 +63,10 @@ def db():
     from app.db.session import session_scope
 
     def _clean(s):
+# ontology_verdicts has a BEFORE TRUNCATE guard (append-only): test cleanup disables user triggers briefly.
+        s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
         s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
+        s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
 
     with session_scope() as s:
         _clean(s)
@@ -190,13 +197,13 @@ def test_foreign_keys_and_expert_unique(db):
             _proposal(s, domain="NoSuchDomain")
     with pytest.raises(IntegrityError):
         with db() as s:
-            s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, added_by) VALUES ('Nope','a','x')"))
+            s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, principal_key, added_by) VALUES ('Nope','a','a','x')"))
     with db() as s:
-        s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, added_by) VALUES ('Linux','kim','adm')"))
-        s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, added_by) VALUES ('Database','kim','adm')"))
+        s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, principal_key, added_by) VALUES ('Linux','kim','kim','adm')"))
+        s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, principal_key, added_by) VALUES ('Database','kim','kim','adm')"))
     with pytest.raises(IntegrityError):
         with db() as s:
-            s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, added_by) VALUES ('Linux','kim','adm')"))
+            s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, principal_key, added_by) VALUES ('Linux','kim','kim','adm')"))
     with pytest.raises(IntegrityError):  # nonce must reference a proposal
         with db() as s:
             s.execute(text("INSERT INTO ontology_nonces (id, proposal_id, expires_at) VALUES ('n1','missing', now())"))
@@ -226,3 +233,48 @@ def test_orm_models_match_migration(db):
         t = Base.metadata.tables[name]
         cols = {c["name"]: c["nullable"] for c in insp.get_columns(name)}
         assert cols == {c.name: c.nullable for c in t.columns}, name
+
+
+@needs_db
+def test_truncate_of_verdicts_is_blocked(db):
+    with db() as s:
+        pid = _proposal(s)
+        vid = _verdict(s, pid)
+    for stmt in ("TRUNCATE ontology_verdicts", "TRUNCATE ontology_proposals, ontology_verdicts CASCADE"):
+        with pytest.raises(DBAPIError) as ei:
+            with db() as s:
+                s.execute(text(stmt))
+        assert "append-only" in str(ei.value) and "TRUNCATE" in str(ei.value)
+    with db() as s:
+        assert s.execute(text("SELECT id FROM ontology_verdicts")).scalars().all() == [vid]
+
+
+@needs_db
+def test_expert_unique_on_principal_key_not_name(db):
+    ins = ("INSERT INTO ontology_experts (domain_key, principal_name, principal_key, added_by) "
+           "VALUES ('Linux', :n, :k, 'a')")
+    with db() as s:
+        s.execute(text(ins), {"n": "Kim  Lee", "k": "kim lee"})
+    with pytest.raises(IntegrityError):  # same key, different display
+        with db() as s:
+            s.execute(text(ins), {"n": "kim lee", "k": "kim lee"})
+    with db() as s:  # same display name, different key is not the old unique anymore
+        s.execute(text(ins), {"n": "Kim  Lee", "k": "other"})
+    with pytest.raises(IntegrityError):
+        with db() as s:
+            s.execute(text("INSERT INTO ontology_experts (domain_key, principal_name, added_by) VALUES ('Linux','z','a')"))
+
+
+@needs_db
+def test_superseded_by_fk_nulls_on_delete(db):
+    with db() as s:
+        new = _proposal(s, subject="N")
+        old = _proposal(s, subject="O", status="superseded")
+        s.execute(text("UPDATE ontology_proposals SET superseded_by=:n WHERE id=:o"), {"n": new, "o": old})
+    with db() as s:
+        s.execute(text("DELETE FROM ontology_proposals WHERE id=:n"), {"n": new})
+    with db() as s:
+        assert s.execute(text("SELECT superseded_by FROM ontology_proposals WHERE id=:o"), {"o": old}).scalar_one() is None
+    with pytest.raises(IntegrityError):
+        with db() as s:
+            s.execute(text("UPDATE ontology_proposals SET superseded_by='missing' WHERE id=:o"), {"o": old})

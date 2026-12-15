@@ -180,8 +180,11 @@ def test_auth_off_casefold_and_nfc_normalization():
     assert d.name == nfc
 
 
-def test_auth_off_internal_whitespace_is_significant():
-    _denied(lambda: auth_off(roster=_roster("kim minsu"), decided_by="kim  minsu"))
+def test_auth_off_internal_whitespace_runs_are_collapsed():
+    # shared service.normalize_name: whitespace runs collapse, but a missing space is still a different name
+    assert auth_off(roster=_roster("kim minsu"), decided_by="kim  minsu").auth_via == "anonymous"
+    assert auth_off(roster=_roster("kim  minsu"), decided_by="kim minsu").auth_via == "anonymous"
+    _denied(lambda: auth_off(roster=_roster("kim minsu"), decided_by="kimminsu"))
 
 
 def test_auth_off_ignores_principal_roles():
