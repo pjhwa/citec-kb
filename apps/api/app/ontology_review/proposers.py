@@ -12,13 +12,21 @@ and containment is acyclic). Consequences: "Oracle" does not match "Oraclevm" or
 ("오라클" is not in "오라클클러스터"). Candidates are other components' canonical names only; the subject side is
 its canonical name only.
 
+Broader link domain rule: the subject's PRIMARY domain is the first of its rule domains in taxonomy order
+(`성능` excluded). A candidate qualifies only if the primary domain is among ITS rule domains; the draft's
+`domain_key` is the subject's primary domain (so "Oracle Linux", primary Linux, is not linked to the
+Database component "Oracle"; "Oracle RAC" is). Among qualifying candidates the winner has the most tokens, then the
+most characters, then the alphabetically first casefolded name (deterministic regardless of input order).
+
 doc_mentions
 ------------
 `evidence["doc_mentions"]` (an int; the service sorts by it) is the number of distinct documents among the first
-DOC_MENTION_CAP active chunks whose GIN-indexed `chunks.tsv` matches the subject's canonical name or variants
+DOC_MENTION_CAP active chunks (ordered by chunk id, so the value is deterministic) whose GIN-indexed `chunks.tsv` matches the subject's canonical name or variants
 (phrase match, 'simple' config, same technique as app.synonyms.mine.make_term_df). Cost per subject is bounded by
 the cap, not by corpus size. When the cap is hit the value is a lower bound and `doc_mentions_capped` is true.
-It is volatile, so it is NOT part of the fingerprint.
+It is volatile, so it is NOT part of the fingerprint. When `doc_mentions_capped` is true the value is only a lower
+bound and is meant for approximate sorting, nothing more. Only the canonical name and its first
+_MENTION_NAME_LIMIT-1 = 7 variants are queried (intended: bounds the tsquery size).
 """
 
 from __future__ import annotations
@@ -33,7 +41,7 @@ from sqlalchemy import func, select
 from sqlalchemy.exc import IntegrityError
 
 from app.db.models import Chunk, LexiconTerm, OntologyDomain, OntologyProposal
-from app.frames.citec_taxonomy import _CITEC_DOMAIN_HINTS
+from app.frames.citec_taxonomy import domain_hints
 from app.ontology_review.service import OntologyError, fingerprint
 
 CROSS_CUTTING_DOMAINS = frozenset({"성능"})
@@ -99,14 +107,21 @@ def token_contains(small: Sequence[str], big: Sequence[str]) -> bool:
 
 # ---------------------------------------------------------------- rule proposer
 
+def _fold(s: str) -> str:
+    return unicodedata.normalize("NFC", unicodedata.normalize("NFC", s).casefold())
+
+
 def _rule_domains(component: Component) -> dict[str, list[str]]:
-    """domain -> sorted matched keywords, in taxonomy order, cross-cutting domains excluded."""
+    """domain -> sorted, casefolded, de-duplicated matched keywords, in taxonomy order, cross-cutting excluded.
+
+    Keywords are casefolded so that a case-only variant added to the lexicon cannot change the evidence (and
+    hence the fingerprint), which would re-propose a rejected item."""
     names = [n for n in (component.canonical, *component.variants) if n and n.strip()]
     out: dict[str, list[str]] = {}
-    for pat, domain in _CITEC_DOMAIN_HINTS:
+    for pat, domain in domain_hints():
         if domain in CROSS_CUTTING_DOMAINS:
             continue
-        hits = {m.group(0) for n in names for m in [pat.search(n)] if m}
+        hits = {_fold(m.group(0)) for n in names for m in [pat.search(n)] if m}
         if hits:
             out.setdefault(domain, [])
             out[domain] = sorted(set(out[domain]) | hits)
@@ -130,22 +145,22 @@ class RuleProposer:
         for c, doms, toks in info:
             if not doms or not toks:
                 continue
-            best: Optional[tuple[Any, Component, list[str]]] = None
+            primary = next(iter(doms))  # the subject's PRIMARY domain: first rule domain in taxonomy order
+            best: Optional[tuple[Any, Component]] = None
             for other, odoms, otoks in info:
                 if other.canonical == c.canonical or not token_contains(otoks, toks):
                     continue
-                shared = [d for d in doms if d in odoms]
-                if not shared:
+                if primary not in odoms:
                     continue
                 key = (-len(otoks), -len(other.canonical), other.canonical.casefold(), other.canonical)
                 if best is None or key < best[0]:
-                    best = (key, other, shared)
+                    best = (key, other)
             if best is not None:
-                _, other, shared = best
+                other = best[1]
                 drafts.append(ProposalDraft(
-                    kind="component_broader", subject=c.canonical, value=other.canonical, domain_key=shared[0],
+                    kind="component_broader", subject=c.canonical, value=other.canonical, domain_key=primary,
                     proposer_kind="rule", proposer_detail={"rule": "name_containment"}, confidence=None,
-                    evidence={"rule": "name_containment", "contained": other.canonical, "shared_domains": shared}))
+                    evidence={"rule": "name_containment", "contained": other.canonical, "primary_domain": primary}))
         return drafts
 
 
@@ -162,7 +177,7 @@ def count_doc_mentions(session, component: Component, cap: int = DOC_MENTION_CAP
         return 0, False
     tsq = reduce(lambda a, b: a.op("||")(b), [func.phraseto_tsquery("simple", n) for n in names])
     hits = (select(Chunk.document_id).where(Chunk.is_active.is_(True), Chunk.tsv.op("@@")(tsq))
-            .limit(cap).subquery())
+            .order_by(Chunk.id).limit(cap).subquery())
     docs, rows = session.execute(select(func.count(func.distinct(hits.c.document_id)), func.count())
                                  .select_from(hits)).one()
     return int(docs or 0), int(rows or 0) >= cap

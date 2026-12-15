@@ -104,7 +104,7 @@ def test_one_representative_per_domain(name, domain):
     assert d.proposer_kind == "rule" and d.confidence is None
     assert d.proposer_detail == {"rule": f"citec_taxonomy:{domain}"}
     assert d.evidence["rule"] == f"citec_taxonomy:{domain}"
-    assert d.evidence["matched_keywords"] == [name]
+    assert d.evidence["matched_keywords"] == [name.casefold()]
 
 
 def test_domain_table_covers_every_taxonomy_domain_except_cross_cutting():
@@ -135,12 +135,19 @@ def test_variants_are_scanned_and_keywords_come_from_the_matching_name():
 def test_multi_domain_component_yields_one_draft_per_domain_in_taxonomy_order():
     out = propose(C("Oracle on Linux"))
     assert domains(out, "Oracle on Linux") == ["Linux", "Database"]
-    assert [d.evidence["matched_keywords"] for d in out] == [["Linux"], ["Oracle"]]
+    assert [d.evidence["matched_keywords"] for d in out] == [["linux"], ["oracle"]]
 
 
-def test_matched_keywords_are_deduplicated_and_sorted():
-    out = propose(C("Oracle", "oracle", "MySQL", "Oracle DB"))
-    assert out[0].evidence["matched_keywords"] == sorted({"Oracle", "oracle", "MySQL"})
+def test_matched_keywords_are_casefolded_deduplicated_and_sorted():
+    out = propose(C("Oracle", "oracle", "MySQL", "ORACLE DB"))
+    assert out[0].evidence["matched_keywords"] == ["mysql", "oracle"]
+
+
+def test_case_variants_do_not_change_the_evidence_or_fingerprint():
+    a = propose(C("Oracle"))[0]
+    b = propose(C("Oracle", "oracle", "ORACLE"))[0]
+    assert a.evidence == b.evidence
+    assert fingerprint(a.kind, a.subject, a.value, a.evidence) == fingerprint(b.kind, b.subject, b.value, b.evidence)
 
 
 def test_no_domain_no_proposal_and_blank_names_ignored():
@@ -164,7 +171,8 @@ def test_broader_by_whole_token_containment():
     assert b.proposer_detail == {"rule": "name_containment"}
     assert b.evidence["rule"] == "name_containment"
     assert b.evidence["contained"] == "Oracle"
-    assert b.evidence["shared_domains"] == ["Database"]
+    assert b.evidence["primary_domain"] == "Database"
+    assert "shared_domains" not in b.evidence
     assert broader(out, "Oracle") == []
 
 
@@ -222,23 +230,43 @@ def test_no_rule_domain_for_subject_means_no_broader():
     assert domains(out, "Foo Bar") == [] and broader(out, "Foo Bar") == []
 
 
-def test_broader_domain_key_is_first_shared_domain_in_subject_order():
+def test_oracle_linux_is_not_linked_to_oracle_because_its_primary_domain_is_linux():
+    out = propose(C("Oracle"), C("Oracle Linux"))
+    assert domains(out, "Oracle Linux") == ["Linux", "Database"]
+    assert broader(out, "Oracle Linux") == []
+
+
+def test_primary_domain_candidates_link_and_set_domain_key():
+    out = propose(C("Oracle"), C("Oracle RAC"), C("NetApp"), C("NetApp Cluster"))
+    (b,) = broader(out, "Oracle RAC")
+    assert (b.value, b.domain_key, b.evidence["primary_domain"]) == ("Oracle", "Database", "Database")
+    (b,) = broader(out, "NetApp Cluster")
+    assert (b.value, b.domain_key, b.evidence["primary_domain"]) == ("NetApp", "Storage", "Storage")
+
+
+def test_two_domain_subject_links_when_candidate_has_its_primary_domain():
     out = propose(C("Oracle Linux"), C("Oracle Linux Node"))
     (b,) = broader(out, "Oracle Linux Node")
-    assert (b.value, b.domain_key) == ("Oracle Linux", "Linux")
-    assert b.evidence["shared_domains"] == ["Linux", "Database"]
+    assert (b.value, b.domain_key, b.evidence["primary_domain"]) == ("Oracle Linux", "Linux", "Linux")
+    out = propose(C("Linux"), C("Oracle Linux Node"))   # candidate only has the subject's primary (Linux)
+    assert [(b.value, b.domain_key) for b in broader(out, "Oracle Linux Node")] == [("Linux", "Linux")]
 
 
-def test_broader_only_counts_domains_both_sides_have():
-    out = propose(C("Oracle"), C("Oracle Linux"))
-    (b,) = broader(out, "Oracle Linux")
-    assert (b.value, b.domain_key) == ("Oracle", "Database")  # Linux is first for the subject but not shared
+def test_candidate_sharing_only_a_secondary_domain_is_not_linked():
+    out = propose(C("Database", "DBMS"), C("Oracle Linux Node"))
+    assert broader(out, "Oracle Linux Node") == []
 
 
-def test_equal_length_candidates_tie_break_is_most_characters_then_alphabetical():
-    out = propose(C("Oracle"), C("Linux"), C("Oracle Linux Box"))
-    (b,) = broader(out, "Oracle Linux Box")
-    assert b.value == "Oracle"   # same token count, more characters wins
+def test_tie_break_is_most_characters_then_casefold_alphabetical_independent_of_input_order():
+    comps = [C("Linux RHEL"), C("RHEL Linux"), C("Linux RHEL Linux")]
+    for order in (comps, comps[::-1], [comps[1], comps[2], comps[0]]):
+        out = RuleProposer().propose(order)
+        assert [b.value for b in broader(out, "Linux RHEL Linux")] == ["Linux RHEL"]
+
+
+def test_more_characters_beat_alphabetical_among_equal_token_counts():
+    out = propose(C("Linux"), C("RHEL"), C("RHEL Linux Box"))
+    assert [b.value for b in broader(out, "RHEL Linux Box")] == ["Linux"]  # 5 chars > 4 chars
 
 
 def test_korean_ascii_mixes():
@@ -281,3 +309,28 @@ def test_drafts_are_frozen_and_fingerprint_stable_for_same_evidence():
 
 def test_component_accepts_list_variants():
     assert Component("A", ["x", "y"]).variants == ("x", "y")
+
+
+def test_tie_break_alphabetical_is_casefolded_not_raw_codepoint_order():
+    comps = [C("linux RHEL"), C("RHEL linux"), C("linux RHEL linux")]  # raw order puts 'R' before 'l'
+    for order in (comps, comps[::-1]):
+        out = RuleProposer().propose(order)
+        assert [b.value for b in broader(out, "linux RHEL linux")] == ["linux RHEL"]
+
+
+def test_tie_break_alphabetical_direction_is_ascending():
+    comps = [C("Omega", "리눅스"), C("Alpha", "리눅스"), C("Omega Alpha Box", "리눅스")]
+    assert [b.value for b in broader(RuleProposer().propose(comps), "Omega Alpha Box")] == ["Alpha"]
+
+
+def test_domain_key_is_the_subjects_primary_domain_not_the_candidates_first_domain():
+    out = propose(C("Oracle Hub", "스위치"), C("Oracle Hub Node"))
+    assert domains(out, "Oracle Hub") == ["Network", "Database"]   # candidate's first domain is Network
+    (b,) = broader(out, "Oracle Hub Node")
+    assert (b.value, b.domain_key, b.evidence["primary_domain"]) == ("Oracle Hub", "Database", "Database")
+
+
+def test_matched_keywords_are_sorted():
+    out = propose(C("Oracle", "MySQL", "PostgreSQL", "MariaDB", "Tibero", "DB2"))
+    kw = out[0].evidence["matched_keywords"]
+    assert kw == sorted(kw) and len(kw) == 6

@@ -102,6 +102,11 @@ _CITEC_DOMAIN_HINTS: list[tuple[re.Pattern[str], str]] = [
 CITEC_DOMAINS: tuple[str, ...] = tuple(name for _, name in _CITEC_DOMAIN_HINTS)
 
 
+def domain_hints() -> tuple[tuple[re.Pattern[str], str], ...]:
+    """Public, read-only snapshot of the ordered (compiled pattern, domain) keyword rules."""
+    return tuple(_CITEC_DOMAIN_HINTS)
+
+
 def tag_citec_domains(text: str, title: str = "") -> list[str]:
     """All matching domains for one incident, in CITEC_DOMAINS order (not
     alphabetical, not match-count order) — same "whole body, not just

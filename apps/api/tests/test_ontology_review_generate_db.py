@@ -102,15 +102,15 @@ def test_stored_columns_and_fingerprint_exclude_volatile_doc_mentions():
     r = row("component_domain", "Oracle", "Database")
     assert r["proposer_kind"] == "rule" and r["confidence"] is None
     assert r["proposer_detail"] == {"rule": "citec_taxonomy:Database"}
-    assert r["evidence"] == {"rule": "citec_taxonomy:Database", "matched_keywords": ["Oracle"],
+    assert r["evidence"] == {"rule": "citec_taxonomy:Database", "matched_keywords": ["oracle"],
                              "doc_mentions": 0, "doc_mentions_capped": False}
-    base = {"rule": "citec_taxonomy:Database", "matched_keywords": ["Oracle"]}
+    base = {"rule": "citec_taxonomy:Database", "matched_keywords": ["oracle"]}
     assert r["fingerprint"] == fingerprint("component_domain", "Oracle", "Database", base)
     b = row("component_broader", "Oracle RAC", "Oracle")
     assert b["evidence"]["contained"] == "Oracle" and b["proposer_detail"] == {"rule": "name_containment"}
     assert b["fingerprint"] == fingerprint("component_broader", "Oracle RAC", "Oracle",
                                            {"rule": "name_containment", "contained": "Oracle",
-                                            "shared_domains": ["Database"]})
+                                            "primary_domain": "Database"})
 
 
 def test_second_run_is_idempotent():
@@ -128,7 +128,7 @@ def test_rejected_fingerprint_is_not_reproposed_but_changed_evidence_is():
     assert (rep.created, rep.skipped_duplicate, rep.skipped_rejected) == (0, 2, 1)
     assert sum(1 for r in rows() if r[1] == "Oracle" and r[0] == "component_domain") == 1
     # a new variant matching another keyword changes the evidence -> new fingerprint -> allowed again
-    rep = run(components=[Component("Oracle", ("MySQL",)), Component("Oracle RAC")])
+    rep = run(components=[Component("Oracle", ("MySQL",)), Component("Oracle RAC")])  # adds keyword 'mysql'
     assert (rep.created, rep.skipped_rejected, rep.skipped_duplicate) == (1, 0, 2)
     assert row("component_domain", "Oracle", "Database")["status"] in ("proposed", "rejected")
     states = sorted(r[4] for r in rows() if r[:3] == ("component_domain", "Oracle", "Database"))
@@ -284,3 +284,53 @@ def test_generation_lock_is_a_transaction_scoped_advisory_lock():
             assert got is False
     with session_scope() as other:
         assert other.scalar(select(func.pg_try_advisory_xact_lock(func.hashtext("ontology_review.generate")))) is True
+
+
+def test_case_variant_in_lexicon_does_not_resurrect_a_rejected_proposal():
+    run(components=COMPS)
+    set_status("component_domain", "Oracle", "Database", "rejected")
+    rep = run(components=[Component("Oracle", ("oracle", "ORACLE")), Component("Oracle RAC")])
+    assert (rep.created, rep.skipped_rejected, rep.skipped_duplicate) == (0, 1, 2)
+
+
+def _matching_chunks(s):
+    return s.execute(text("SELECT id, document_id FROM chunks WHERE tsv @@ phraseto_tsquery('simple', 'Oracle') ORDER BY id")).all()
+
+
+def test_doc_mentions_is_deterministic_first_chunks_by_id_on_a_corpus_larger_than_the_cap():
+    for _ in range(12):          # inserted FIRST: earlier in heap order, but later by id
+        doc("Oracle in a late-id document")
+    a = doc("Oracle in the early-id document")
+    with session_scope() as s:
+        s.execute(text("UPDATE chunks SET id = 'zz' || id"))
+        s.execute(text("UPDATE chunks SET id = 'aa01' WHERE document_id = :d"), {"d": a})
+        for i in range(2, 6):
+            s.execute(text("INSERT INTO chunks (id, document_id, ordinal, text, header_context, token_count, tsv, is_active) "
+                           "SELECT :nid, document_id, :o, text, header_context, token_count, tsv, true "
+                           "FROM chunks WHERE id = 'aa01'"), {"nid": f"aa0{i}", "o": i})
+        expected = len({d for _, d in _matching_chunks(s)[:5]})
+        assert expected == 1   # first five chunks by id all belong to the early document
+        first = count_doc_mentions(s, Component("Oracle"), cap=5)
+        second = count_doc_mentions(s, Component("Oracle"), cap=5)
+    assert first == second == (1, True)
+
+
+def test_mention_query_looks_only_at_canonical_and_seven_variants():
+    doc("the quokka appears here")
+    variants = tuple(f"nomatch{i}" for i in range(7)) + ("quokka", "quokka marsupial")
+    assert len(variants) == 9
+    with session_scope() as s:
+        assert count_doc_mentions(s, Component("Zeta", variants)) == (0, False)         # 8th/9th variants are ignored
+        assert count_doc_mentions(s, Component("Zeta", variants[:6] + ("quokka",))) == (1, False)  # 7th is the last used
+
+
+def test_conflicting_open_proposal_committed_between_read_and_flush_is_a_409():
+    def counter(session, comp):
+        svc.create_human_proposal("component_domain", "Oracle", "Database", "Database", "race", "kim")
+        return 0, False
+
+    with pytest.raises(OntologyError) as ei:
+        run(components=[Component("Oracle")], mention_counter=counter)
+    assert ei.value.status_code == 409
+    assert [r[:3] for r in rows()] == [("component_domain", "Oracle", "Database")]
+    assert rows()[0][4] == "proposed" and row("component_domain", "Oracle", "Database")["proposer_kind"] == "human"
