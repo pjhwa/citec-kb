@@ -103,6 +103,13 @@ def _handle(job_type: str, payload: dict[str, Any]) -> dict[str, Any]:
         # down while a sync is genuinely just still running). Timeout is a
         # generous ceiling, not an expected duration.
         return _http_json("POST", "/v1/confluence-map/_run-sync", body=payload, timeout=24 * 3600)
+    if job_type == "checkitem_sync":
+        # 인제스트+임베딩(9천여 건)이라 오래 걸릴 수 있다. 안전장치/오류로 중단되면
+        # result.aborted — 잡을 failed 로 만들어 admin 에 사유가 보이게 한다.
+        result = _http_json("POST", "/v1/checkitems/_sync/run", timeout=6 * 3600)
+        if result.get("aborted"):
+            raise ValueError(str(result.get("reason") or "aborted"))
+        return result
     if job_type == "embed_document":
         doc_id = payload.get("document_id")
         if not doc_id:

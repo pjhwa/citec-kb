@@ -112,6 +112,18 @@ scripts/prod_pull_apply.sh -y ~/tmp/citec-kb-prod-full-*.tar.gz
 
 ---
 
+## 체크아이템 JSON 갱신 (admin 화면)
+
+새 `checkitem_list_KO_*.json` / `checkitem_list_EN_*.json`을 운영 `data/raw/checkitems/`에 저장하면, admin.html → **데이터 수집 → 체크아이템 갱신** 탭에서 처리한다.
+
+1. **구버전 JSON은 폴더 밖으로 치운다** (폴더 안 `*.json` 전부가 "새 버전"으로 간주됨).
+2. 탭을 열면 파일별 건수와 DB 대비 추가/변경/동일/삭제 건수, 삭제 대상 목록이 나온다 (DB 쓰기 없음).
+3. **전체 실행** → worker 가 ① 인제스트 ② 임베딩 ③ 새 JSON에 없는 코드 폐기를 순서대로 자동 수행 (잡 타입 `checkitem_sync`, admin 권한).
+   - 같은 코드의 이전 내용은 **덮어쓴다** (이력 없음). 되돌리려면 이전 JSON 으로 다시 실행하거나 DB 백업 복원.
+   - 안전장치: 언어별 삭제 비율 20% 초과, 한 언어가 통째로 없음, JSON 파싱 오류, 인제스트/임베딩 오류 시 **삭제 전에** 중단하고 사유를 표시.
+   - 동시 실행은 Postgres advisory lock 으로 막는다.
+4. CLI 로 삭제 단계만: `docker compose exec -T api python3 - --raw-dir /data/raw [--apply] < scripts/retire_removed_checkitems.py`
+
 ## 번들 구성
 
 | 번들 | 파일명 | 언제 | 크기 |
