@@ -5,12 +5,15 @@ from __future__ import annotations
 import re
 from typing import Any, Optional
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy import case, func, or_, select
 
+from app.auth.deps import require_roles
+from app.auth.principal import Principal
 from app.db.models import Checkitem
 from app.db.session import session_scope
 from app.doc_access import attach_document_access
+from app.settings import get_settings
 
 router = APIRouter(prefix="/v1", tags=["checkitems"])
 
@@ -253,6 +256,36 @@ def list_checkitems(
     return list_checkitems_core(
         q=q, area=area, category_1=category_1, limit=limit, offset=offset
     )
+
+
+@router.get("/checkitems/_sync/preview")
+def checkitem_sync_preview(
+    principal: Principal = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    """폴더(data/raw/checkitems)의 JSON 과 DB 비교 — 추가/변경/동일/삭제 건수. DB 쓰기 없음."""
+    _ = principal
+    from app.ingest.checkitem_sync import SyncAborted, check_guards, compute_diff
+
+    try:
+        diff = compute_diff(get_settings().raw_dir)
+    except SyncAborted as exc:
+        return {"ok": False, "reason": str(exc), "files": [], "per_lang": {}, "removed": []}
+    reason = check_guards(diff)
+    return {"ok": reason is None, "reason": reason, **diff}
+
+
+@router.post("/checkitems/_sync/run")
+def checkitem_sync_run(
+    principal: Principal = Depends(require_roles("admin")),
+) -> dict[str, Any]:
+    """인제스트 → 임베딩 → 삭제 폐기를 한 번에 (동기, 오래 걸림). worker 잡 `checkitem_sync` 가 호출한다."""
+    _ = principal
+    from app.ingest.checkitem_sync import SyncAborted, run_full_sync
+
+    try:
+        return run_full_sync(get_settings().raw_dir)
+    except SyncAborted as exc:
+        return {"aborted": True, "reason": str(exc)}
 
 
 @router.get("/checkitems/{code}")

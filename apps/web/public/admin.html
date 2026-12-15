@@ -349,6 +349,7 @@
       <div class="tabs" role="tablist" data-tabs="ingest" aria-label="데이터 수집 보기">
         <button type="button" role="tab" data-tab="ingest-prog" aria-selected="true">인제스트 · 임베딩</button>
         <button type="button" role="tab" data-tab="ingest-map" aria-selected="false">Confluence 맵</button>
+        <button type="button" role="tab" data-tab="ingest-ci" aria-selected="false">체크아이템 갱신</button>
         <button type="button" role="tab" data-tab="ingest-graph" aria-selected="false">지식그래프 <span class="tdot" id="tdGraph"></span></button>
       </div>
       <div class="tab-panel" id="ingest-prog" role="tabpanel"><div class="card">
@@ -387,6 +388,37 @@
       <label class="toggle"><input type="checkbox" id="newIsExplicit"/> explicit page</label>
       <button type="button" id="btnAddSpace">추가</button>
     </div>
+  </div></div>
+      <div class="tab-panel" id="ingest-ci" role="tabpanel" hidden><div class="card">
+    <div class="job-top">
+      <strong>체크아이템 JSON 갱신</strong>
+      <span>
+        <span id="ciState" class="badge na">…</span>
+        <button type="button" class="ghost" id="btnCiPreview">다시 비교</button>
+        <button type="button" id="btnCiRun" disabled>전체 실행 (인제스트 → 임베딩 → 삭제 반영)</button>
+      </span>
+    </div>
+    <p class="meta" style="margin:4px 0 8px">
+      <code>data/raw/checkitems/</code> 폴더의 새 KO·EN JSON을 DB와 비교합니다. 실행하면 worker가 백그라운드로
+      ① 추가·변경분 인제스트 ② 임베딩 ③ 새 JSON에서 빠진 코드 폐기를 자동으로 이어서 처리합니다.
+      같은 코드는 이전 내용을 <b>덮어씁니다</b>(이력 미보관). 언어별 삭제가 20%를 넘거나 한 언어가 통째로 없으면 아무것도 바꾸지 않고 중단합니다.
+      이전 JSON은 이 폴더에서 치우세요(폴더 안 *.json 전부가 &quot;새 버전&quot;입니다).
+    </p>
+    <div id="ciReason" class="meta"></div>
+    <table class="tbl">
+      <thead><tr><th>파일</th><th>크기</th><th>수정 시각</th><th>건수</th></tr></thead>
+      <tbody id="ciFiles"><tr><td colspan="4" class="meta">탭을 열면 비교합니다</td></tr></tbody>
+    </table>
+    <table class="tbl" style="margin-top:8px">
+      <thead><tr><th>언어</th><th>JSON</th><th>DB</th><th>추가</th><th>변경</th><th>동일</th><th>삭제</th></tr></thead>
+      <tbody id="ciDiff"><tr><td colspan="7" class="meta">—</td></tr></tbody>
+    </table>
+    <details id="ciRemovedBox" style="margin-top:8px" hidden>
+      <summary id="ciRemovedSum">삭제 대상</summary>
+      <div id="ciRemoved" class="meta" style="max-height:240px;overflow:auto;white-space:pre-wrap"></div>
+    </details>
+    <div id="ciJob" class="row" style="margin-top:8px"><span>최근 실행</span><span class="meta">—</span></div>
+    <span id="ciMsg" class="meta"></span>
   </div></div>
       <div class="tab-panel" id="ingest-graph" role="tabpanel" hidden>
         <div class="card" id="graphCard">
@@ -871,6 +903,7 @@ async function refresh() {
   catch (e) { problems.push(String(e)); }
   try { await refreshGraphStatus(); }
   catch (e) { problems.push(String(e)); }
+  await refreshCiJob();
 
   $("msg").textContent = problems.length
     ? problems.join(" | ")
@@ -1148,6 +1181,76 @@ async function refreshMapSync() {
     $("mapSyncBody").innerHTML = '<tr><td colspan="6" class="meta">' + esc(String(e)) + '</td></tr>';
   }
 }
+
+/* ---- 체크아이템 갱신 탭 ---- */
+let ciBlocked = true;
+async function refreshCiPreview() {
+  $("ciMsg").textContent = "비교 중… (JSON 수 MB를 읽습니다)";
+  try {
+    const r = await CitecAuth.apiFetch("/v1/checkitems/_sync/preview");
+    if (r.status === 401 || r.status === 403) { $("ciMsg").textContent = "관리자 권한 필요"; return; }
+    const d = await readJson(r, "/v1/checkitems/_sync/preview");
+    $("ciFiles").innerHTML = (d.files || []).length
+      ? d.files.map((f) => "<tr><td>" + esc(f.name) + "</td><td>" + fmtBytes(f.size) + "</td><td>" + fmtTs(f.mtime) +
+          "</td><td>" + (f.error ? '<span class="badge bad">' + esc(f.error) + "</span>"
+            : Object.keys(f.counts).map((l) => esc(l) + " " + f.counts[l]).join(" · ")) + "</td></tr>").join("")
+      : '<tr><td colspan="4" class="meta">JSON 파일 없음</td></tr>';
+    const langs = Object.keys(d.per_lang || {});
+    $("ciDiff").innerHTML = langs.length
+      ? langs.map((l) => { const c = d.per_lang[l];
+          return "<tr><td>" + esc(l) + "</td><td>" + c.json + "</td><td>" + c.db + "</td><td>" + c.added +
+            "</td><td>" + c.changed + "</td><td>" + c.unchanged + "</td><td>" + (c.removed ? "<b>" + c.removed + "</b>" : 0) + "</td></tr>"; }).join("")
+      : '<tr><td colspan="7" class="meta">—</td></tr>';
+    const box = $("ciRemovedBox");
+    box.hidden = !d.removed_total;
+    $("ciRemovedSum").textContent = "삭제 대상 " + (d.removed_total || 0) + "건" + (d.removed_truncated ? " (앞 " + d.removed.length + "건만 표시)" : "");
+    $("ciRemoved").textContent = (d.removed || []).map((x) => x.code + " [" + x.lang + "]").join("\n");
+    $("ciReason").innerHTML = d.ok ? "" : '<span class="badge bad">실행 불가</span> ' + esc(d.reason || "");
+    ciBlocked = !d.ok;
+    ciPreview = d;
+    $("ciMsg").textContent = "";
+    applyCiButton();
+  } catch (e) { $("ciMsg").textContent = String(e); }
+}
+let ciPreview = null;
+let ciRunning = false;
+function applyCiButton() { $("btnCiRun").disabled = ciBlocked || ciRunning; }
+async function refreshCiJob() {
+  try {
+    const r = await CitecAuth.apiFetch("/v1/jobs?limit=200");
+    if (!r.ok) return;
+    const d = await readJson(r, "/v1/jobs");
+    const j = (d.items || []).find((x) => x.type === "checkitem_sync");
+    ciRunning = !!j && (j.status === "queued" || j.status === "running");
+    if (!j) { badge($("ciState"), null, "실행 이력 없음"); $("ciJob").innerHTML = '<span>최근 실행</span><span class="meta">—</span>'; applyCiButton(); return; }
+    badge($("ciState"), ciRunning ? null : j.status === "done", ciRunning ? (j.status === "queued" ? "대기열" : "실행 중") : (j.status === "done" ? "완료" : j.status === "skipped" ? "건너뜀" : "실패"));
+    let detail = "";
+    const res = j.result;
+    if (res && typeof res === "object" && res.ingest) {
+      detail = "인제스트 +" + res.ingest.inserted + " / 갱신 " + res.ingest.updated + " / 동일 " + res.ingest.skipped +
+        (res.embed ? " · 임베딩 " + res.embed.embedded : "") + (res.retire ? " · 삭제 " + res.retire.removed : "");
+    }
+    $("ciJob").innerHTML = "<span>최근 실행</span><span>" + fmtTs(j.finished_at ? new Date(j.finished_at * 1000).toISOString() : (j.created_at ? new Date(j.created_at * 1000).toISOString() : null)) +
+      " " + esc(detail) + (j.error ? ' <span class="badge bad">' + esc(j.error) + "</span>" : "") + "</span>";
+    applyCiButton();
+  } catch (e) { /* 폴링 실패는 조용히 */ }
+}
+$("btnCiPreview").onclick = refreshCiPreview;
+document.querySelector('[data-tab="ingest-ci"]').addEventListener("click", () => { if (!ciPreview) refreshCiPreview(); });
+$("btnCiRun").onclick = async () => {
+  const pl = (ciPreview && ciPreview.per_lang) || {};
+  const sum = Object.keys(pl).map((l) => l + ": 추가 " + pl[l].added + " · 변경 " + pl[l].changed + " · 삭제 " + pl[l].removed).join("\n");
+  if (!window.confirm("체크아이템을 갱신합니다 (인제스트 → 임베딩 → 삭제 반영).\n" + sum + "\n\n같은 코드의 이전 내용은 덮어써집니다. 계속할까요?")) return;
+  $("ciMsg").textContent = "요청 중…";
+  try {
+    const r = await CitecAuth.apiFetch("/v1/jobs", { method: "POST", body: { type: "checkitem_sync", payload: {} } });
+    const d = await r.json();
+    if (!r.ok) { $("ciMsg").textContent = "실패: " + (d.detail || r.status); return; }
+    ciRunning = true; applyCiButton();
+    $("ciMsg").textContent = "큐에 등록됨 (job " + d.id + ") — worker가 백그라운드로 실행합니다.";
+    await refreshCiJob();
+  } catch (e) { $("ciMsg").textContent = String(e); }
+};
 
 $("btnMapRun").onclick = async () => {
   $("mapMsg").textContent = "요청 중…";
