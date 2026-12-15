@@ -27,7 +27,7 @@
 - Modify: `apps/api/app/db/models.py` (5개 모델 추가; 결정 모델 근처 패턴 참고)
 - Create: `apps/api/app/ontology_review/__init__.py`, `service.py`, `proposers.py`, `authz.py`, `cli.py`
 - Create: `apps/api/app/routers/ontology_review.py` (+ `app/main.py`에 등록)
-- Modify: `apps/api/app/settings.py` (`ONTOLOGY_REVIEW_ENABLED`=false, `ONTOLOGY_ADMIN_OVERRIDE`=false, `ONTOLOGY_LLM_ENABLED`=false, `ONTOLOGY_LLM_MAX_CALLS`=20)
+- Modify: `apps/api/app/settings.py` (`ONTOLOGY_REVIEW_ENABLED`=false, `ONTOLOGY_ADMIN_OVERRIDE`=false; LLM 플래그 `ONTOLOGY_LLM_ENABLED`·`ONTOLOGY_LLM_MAX_CALLS`와 CLI `--no-llm`은 PR 3에서 추가)
 - Create: `docs/ONTOLOGY_REVIEW.md`(사용법·API·운영 절차 초안; 이후 PR이 갱신)
 - Tests: `apps/api/tests/test_ontology_review_*.py`
 
