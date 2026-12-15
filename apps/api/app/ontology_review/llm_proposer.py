@@ -19,8 +19,9 @@ import json
 import logging
 import math
 import re
+import time
 import unicodedata
-from typing import Any, Optional, Protocol, Sequence, runtime_checkable
+from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 from app.frames.citec_taxonomy import CITEC_DOMAINS
 from app.ontology_review.proposers import CROSS_CUTTING_DOMAINS, Component, ProposalDraft, _rule_domains
@@ -34,6 +35,7 @@ MAX_NAME_LEN = 200
 MAX_VARIANTS = 8
 MAX_REASON_LEN = 200
 MAX_RESPONSE_CHARS = 1_000_000
+MAX_CONSECUTIVE_FAILURES = 3  # circuit breaker: stop the LLM stage after this many failed batches in a row
 
 DEFAULT_DOMAINS: tuple[str, ...] = tuple(d for d in CITEC_DOMAINS if d not in CROSS_CUTTING_DOMAINS)
 
@@ -49,7 +51,7 @@ class LLMClient(Protocol):
 
 # ---------------------------------------------------------------- adapter over the project's chat path
 
-_HTTP_STATUS = re.compile(r"HTTP\s+(\d{3})")
+_HTTP_STATUS = re.compile(r"HTTP\s+(\d{3})|response_?[cC]ode=(\d{3})")
 _UNAVAILABLE_WORDS = re.compile(r"credit|quota|unauthori|forbidden|insufficient|payment|invalid api key", re.I)
 
 
@@ -85,7 +87,8 @@ class ChatCompleteClient:
         except llm_chat.LLMChatError as exc:
             msg = str(exc)
             m = _HTTP_STATUS.search(msg)
-            if (m and m.group(1) in ("401", "402", "403")) or (not m and _UNAVAILABLE_WORDS.search(msg)):
+            code = (m.group(1) or m.group(2)) if m else None
+            if (code in ("401", "402", "403")) or (not m and _UNAVAILABLE_WORDS.search(msg)):
                 raise LLMUnavailable(msg[:300]) from exc
             raise
 
@@ -150,12 +153,8 @@ def _clean_reason(v: Any) -> Optional[str]:
     return s or None
 
 
-def parse_response(raw: str, sent: dict[str, str], allowed: Sequence[str]
-                   ) -> tuple[list[tuple[str, str, float, Optional[str]]], int, int]:
-    """Strictly validate one reply. `sent` maps NFC(canonical) -> canonical for the batch.
-
-    Returns (valid [(canonical, domain, confidence, reason)], discarded, no_domain). Raises ValueError when the
-    reply as a whole is unusable (not JSON, not an array, absurdly large). Per-item problems are discarded."""
+def _parse(raw: str, sent: dict[str, str], allowed: Sequence[str]
+           ) -> tuple[list[tuple[str, str, float, Optional[str]]], int, int, dict[str, str]]:
     if not isinstance(raw, str) or len(raw) > MAX_RESPONSE_CHARS:
         raise ValueError("response too large or not text")
     text = raw.strip()
@@ -171,7 +170,14 @@ def parse_response(raw: str, sent: dict[str, str], allowed: Sequence[str]
     allowed_set = set(allowed)
     out: list[tuple[str, str, float, Optional[str]]] = []
     seen: set[str] = set()
+    outcomes: dict[str, str] = {}
     discarded = no_domain = 0
+
+    def note(canonical: str, outcome: str) -> None:  # proposed > null > discarded
+        rank = {"discarded": 0, "null": 1, "proposed": 2}
+        if canonical not in outcomes or rank[outcome] > rank[outcomes[canonical]]:
+            outcomes[canonical] = outcome
+
     for item in data:
         if not isinstance(item, dict):
             discarded += 1
@@ -183,19 +189,33 @@ def parse_response(raw: str, sent: dict[str, str], allowed: Sequence[str]
             continue
         if dom is None:
             no_domain += 1
+            note(canonical, "null")
             continue
         if not isinstance(dom, str) or dom not in allowed_set:
             discarded += 1
+            note(canonical, "discarded")
             continue
         if isinstance(conf, bool) or not isinstance(conf, (int, float)) or not math.isfinite(conf) \
                 or not 0 <= conf <= 1:
             discarded += 1
+            note(canonical, "discarded")
             continue
         if canonical in seen:
             discarded += 1
             continue
         seen.add(canonical)
+        note(canonical, "proposed")
         out.append((canonical, dom, float(conf), _clean_reason(item.get("reason"))))
+    return out, discarded, no_domain, outcomes
+
+
+def parse_response(raw: str, sent: dict[str, str], allowed: Sequence[str]
+                   ) -> tuple[list[tuple[str, str, float, Optional[str]]], int, int]:
+    """Strictly validate one reply. `sent` maps NFC(canonical) -> canonical for the batch.
+
+    Returns (valid [(canonical, domain, confidence, reason)], discarded, no_domain). Raises ValueError when the
+    reply as a whole is unusable (not JSON, not an array, absurdly large). Per-item problems are discarded."""
+    out, discarded, no_domain, _ = _parse(raw, sent, allowed)
     return out, discarded, no_domain
 
 
@@ -203,16 +223,22 @@ def parse_response(raw: str, sent: dict[str, str], allowed: Sequence[str]
 
 def _new_stats() -> dict[str, Any]:
     return {"calls": 0, "batches_failed": 0, "discarded_items": 0, "no_domain": 0, "truncated": False,
-            "unavailable": False, "excluded": 0, "skipped_oversized": 0, "proposed": 0}
+            "unavailable": False, "excluded": 0, "skipped_already_asked": 0, "skipped_oversized": 0,
+            "skipped_collision": 0, "deadline_reached": False, "aborted_after_failures": False, "proposed": 0}
 
 
 class LLMProposer:
-    """Proposer for components without any rule domain. `last_stats` describes the latest `propose` run."""
+    """Proposer for components without any rule domain.
+
+    `last_stats` describes the latest `propose` run; `last_asks` maps subject -> outcome ('proposed'|'null'|
+    'discarded') for subjects whose answer was PROCESSED (generate_proposals stores them so they are not asked
+    again). Subjects of failed batches, and subjects the model left out of a reply, are not recorded."""
 
     uses_llm = True
 
     def __init__(self, client: LLMClient, *, max_calls: int, batch_size: int, model_id: str,
-                 prompt_version: str = PROMPT_VERSION, domains: Sequence[str] = DEFAULT_DOMAINS) -> None:
+                 prompt_version: str = PROMPT_VERSION, domains: Sequence[str] = DEFAULT_DOMAINS,
+                 deadline_seconds: Optional[float] = None, clock: Callable[[], float] = time.monotonic) -> None:
         if max_calls < 0:
             raise ValueError("max_calls must be >= 0")
         if not 1 <= batch_size <= MAX_BATCH_SIZE:
@@ -222,14 +248,19 @@ class LLMProposer:
         self.batch_size = batch_size
         self.model_id = model_id
         self.prompt_version = prompt_version
+        self.deadline_seconds = deadline_seconds
+        self.clock = clock
         self.domains = tuple(d for d in domains if d not in CROSS_CUTTING_DOMAINS)
         self.last_stats: dict[str, Any] = _new_stats()
+        self.last_asks: dict[str, str] = {}
 
-    def propose(self, components: Sequence[Component], *, exclude_subjects: frozenset[str] = frozenset()
-                ) -> list[ProposalDraft]:
+    def propose(self, components: Sequence[Component], *, exclude_subjects: frozenset[str] = frozenset(),
+                asked_subjects: frozenset[str] = frozenset()) -> list[ProposalDraft]:
         stats = self.last_stats = _new_stats()
+        asks = self.last_asks = {}
         todo: dict[str, Component] = {}
-        for c in components:
+        nfc_seen: set[str] = set()
+        for c in sorted(components, key=lambda x: x.canonical or ""):
             name = c.canonical
             if not name or not name.strip() or name in todo:
                 continue
@@ -237,19 +268,31 @@ class LLMProposer:
                 continue  # the rule proposer already covers it
             elif name in exclude_subjects:
                 stats["excluded"] += 1
+            elif name in asked_subjects:
+                stats["skipped_already_asked"] += 1
             elif len(name) > MAX_NAME_LEN:
                 stats["skipped_oversized"] += 1
+            elif unicodedata.normalize("NFC", name) in nfc_seen:
+                stats["skipped_collision"] += 1  # same NFC spelling as an earlier component: keep the first
             else:
+                nfc_seen.add(unicodedata.normalize("NFC", name))
                 todo[name] = c
         ordered = [todo[k] for k in sorted(todo)]
         batches = [ordered[i:i + self.batch_size] for i in range(0, len(ordered), self.batch_size)]
         drafts: list[ProposalDraft] = []
-        for batch in batches:
+        started = self.clock()
+        consecutive_failures = 0
+        for n, batch in enumerate(batches):
             if stats["calls"] >= self.max_calls:
                 stats["truncated"] = True
                 break
+            if self.deadline_seconds is not None and self.clock() - started >= self.deadline_seconds:
+                stats["truncated"] = True
+                stats["deadline_reached"] = True
+                break
             system, user = build_prompt(batch, self.domains)
             stats["calls"] += 1
+            failed = False
             try:
                 raw = self.client.complete(system, user, temperature=0,
                                            max_tokens=min(4096, 200 + 120 * len(batch)))
@@ -258,18 +301,31 @@ class LLMProposer:
                 logger.warning("ontology LLM stage stopped: %s", exc)
                 break
             except Exception as exc:  # noqa: BLE001 - one failed batch must not break the run
-                stats["batches_failed"] += 1
+                failed = True
                 logger.warning("ontology LLM batch failed: %s", type(exc).__name__)
-                continue
-            sent = {unicodedata.normalize("NFC", c.canonical): c.canonical for c in batch}
-            try:
-                items, discarded, no_domain = parse_response(raw, sent, self.domains)
-            except ValueError as exc:
+                logger.debug("ontology LLM batch failure detail: %s", str(exc)[:200])
+            if not failed:
+                sent = {unicodedata.normalize("NFC", c.canonical): c.canonical for c in batch}
+                try:
+                    items, discarded, no_domain, outcomes = _parse(raw, sent, self.domains)
+                except ValueError as exc:
+                    failed = True
+                    logger.warning("ontology LLM reply rejected: %s", exc)
+            if failed:
                 stats["batches_failed"] += 1
-                logger.warning("ontology LLM reply rejected: %s", exc)
+                consecutive_failures += 1
+                if consecutive_failures >= MAX_CONSECUTIVE_FAILURES:
+                    stats["aborted_after_failures"] = True
+                    if n + 1 < len(batches):
+                        stats["truncated"] = True
+                    logger.warning("ontology LLM stage aborted after %d consecutive failed batches",
+                                   consecutive_failures)
+                    break
                 continue
+            consecutive_failures = 0
             stats["discarded_items"] += discarded
             stats["no_domain"] += no_domain
+            asks.update(outcomes)
             for canonical, domain, conf, reason in items:
                 evidence: dict[str, Any] = {"rule": RULE_NAME, "model": self.model_id,
                                             "prompt_version": self.prompt_version}

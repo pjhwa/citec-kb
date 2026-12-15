@@ -447,6 +447,7 @@ class S:
         self.ontology_llm_enabled = enabled
         self.ontology_llm_max_calls = calls
         self.ontology_llm_batch_size = batch
+        self.ontology_llm_deadline_seconds = 300
         self.llm_backend = backend
         self.company_model_id = "glm-5.2"
         self.openrouter_model_id = "z-ai/glm-5.2"

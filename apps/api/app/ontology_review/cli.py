@@ -24,6 +24,8 @@ def build_parser() -> argparse.ArgumentParser:
     g = sub.add_parser("generate", help="run the proposers and store new proposals")
     g.add_argument("--dry-run", action="store_true",
                    help="count what would be created; write nothing (never calls the LLM)")
+    g.add_argument("--retry-llm", dest="retry_llm", action="store_true",
+                   help="ask the LLM again about components it was already asked (same prompt_version)")
     lg = g.add_mutually_exclusive_group()
     lg.add_argument("--no-llm", dest="llm", action="store_const", const=False, default=None,
                     help="rules only, even when ONTOLOGY_LLM_ENABLED is on")
@@ -51,12 +53,12 @@ def _default_actor() -> str:
         return "cli"
 
 
-def _cmd_generate(dry_run: bool, llm: Optional[bool] = None) -> None:
+def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = False) -> None:
     from app.settings import get_settings
 
     proposers = build_proposers(get_settings(), use_llm=llm)
     with session_scope() as s:
-        rep = generate_proposals(s, proposers, dry_run=dry_run)
+        rep = generate_proposals(s, proposers, dry_run=dry_run, retry_llm=retry_llm)
     d = asdict(rep)
     per = " ".join(f"{k}={v}" for k, v in sorted(d.pop("per_domain").items())) or "-"
     llm_stats = d.pop("llm")
@@ -71,7 +73,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "generate":
-            _cmd_generate(args.dry_run, args.llm)
+            _cmd_generate(args.dry_run, args.llm, args.retry_llm)
         elif args.experts_cmd == "add":
             e = svc.add_expert(args.domain, args.name, args.by or _default_actor())
             print(f"added\t{e['domain_key']}\t{e['principal_name']}")

@@ -186,7 +186,7 @@ def delete_expert(domain_key: str = Query(..., min_length=1, max_length=64),
 
 
 @router.post("/generate")
-def post_generate(dry_run: bool = False, llm: Optional[bool] = None,
+def post_generate(dry_run: bool = False, llm: Optional[bool] = None, retry_llm: bool = False,
                   principal: Principal = Depends(_ADMIN)) -> dict[str, Any]:
     """`llm=false` forces rules only; omitted/true follow ONTOLOGY_LLM_ENABLED (the flag is the master switch).
     The response gains an `llm` object only when the LLM stage was configured (dry_run never calls the LLM)."""
@@ -195,7 +195,7 @@ def post_generate(dry_run: bool = False, llm: Optional[bool] = None,
 
     def run() -> dict[str, Any]:
         with session_scope() as s:
-            rep = generate_proposals(s, proposers, dry_run=dry_run)
+            rep = generate_proposals(s, proposers, dry_run=dry_run, retry_llm=retry_llm)
         out = {"dry_run": dry_run, **asdict(rep)}
         if out["llm"] is None:
             del out["llm"]

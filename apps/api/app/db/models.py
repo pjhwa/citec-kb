@@ -971,6 +971,21 @@ class OntologyNonce(Base):
     used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
 
 
+class OntologyLlmAsk(Base):
+    """LLM 제안기가 이미 물어본 컴포넌트(prompt_version별). 마이그레이션 0028."""
+
+    __tablename__ = "ontology_llm_asks"
+    __table_args__ = (
+        CheckConstraint("outcome IN ('proposed','null','discarded')", name="ck_ontology_llm_asks_outcome"),
+    )
+
+    subject: Mapped[str] = mapped_column(String(256), primary_key=True)
+    prompt_version: Mapped[str] = mapped_column(String(64), primary_key=True)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    outcome: Mapped[str] = mapped_column(String(16), nullable=False)
+    asked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False, server_default=func.now())
+
+
 class DogetherSwimMatch(Base):
     """번호 없는 DOgether [장애사례] 글 ↔ SWIM 장애 내용 매칭 결과. 게시글 metadata에는 쓰지 않는다
     (수집기가 같은 글을 다시 올리면 metadata가 새로 만들어져 덮이기 때문)."""

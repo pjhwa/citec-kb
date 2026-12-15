@@ -24,5 +24,6 @@ def build_proposers(settings: Any, *, use_llm: Optional[bool] = None) -> list[Pr
         return proposers
     proposers.append(LLMProposer(
         client, max_calls=settings.ontology_llm_max_calls, batch_size=settings.ontology_llm_batch_size,
+        deadline_seconds=settings.ontology_llm_deadline_seconds,
         model_id=str(getattr(client, "model_id", "unknown")), prompt_version=PROMPT_VERSION))
     return proposers

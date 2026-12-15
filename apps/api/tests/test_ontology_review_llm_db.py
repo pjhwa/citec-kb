@@ -68,7 +68,7 @@ def clean():
     def _c():
         with session_scope() as s:
             s.execute(text("ALTER TABLE ontology_verdicts DISABLE TRIGGER USER"))
-            s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts CASCADE"))
+            s.execute(text("TRUNCATE ontology_nonces, ontology_verdicts, ontology_proposals, ontology_experts, ontology_llm_asks CASCADE"))
             s.execute(text("ALTER TABLE ontology_verdicts ENABLE TRIGGER USER"))
             s.execute(text("DELETE FROM lexicon_terms WHERE canonical = ANY(:n)"), {"n": list(LEX)})
             s.execute(text("UPDATE ontology_domains SET active = true"))
@@ -131,11 +131,11 @@ def test_rejected_llm_proposal_is_not_reproposed_even_with_new_confidence_reason
     f = Fake("Storage", 0.95, reason="totally different reason")
     p = LLMProposer(f, max_calls=5, batch_size=20, model_id="another-model", prompt_version="v2")
     rep = run([p], components=[Component("Zzqx Gllm A")])
-    assert f.calls == 1  # rejected subjects are asked again (cost bounded by max_calls) ...
+    assert f.calls == 1  # a new prompt_version asks again (a rejected subject is NOT re-asked under the same one) ...
     assert rep.created == 0 and rep.skipped_rejected == 1  # ... but the same suggestion is blocked
     assert [r[4] for r in rows()] == ["rejected"]
-    # a DIFFERENT domain for the same subject is a new suggestion
-    rep = run([llm(Fake("Network", 0.5))], components=[Component("Zzqx Gllm A")])
+    # a DIFFERENT domain for the same subject is a new suggestion (it was already asked: needs retry_llm)
+    rep = run([llm(Fake("Network", 0.5))], components=[Component("Zzqx Gllm A")], retry_llm=True)
     assert rep.created == 1 and sorted((r[2], r[4]) for r in rows()) == [("Network", "proposed"), ("Storage", "rejected")]
 
 
