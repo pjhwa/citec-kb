@@ -301,3 +301,81 @@ def test_ghost_rule_ignores_multilabel_and_incoming_only_nodes(driver):
     ):
         assert parity() == before
     assert parity() == before
+
+
+def _chain_cypher(names: list[str], *, close: bool) -> str:
+    """names[0]->names[1]->... BROADER 체인(close=True면 마지막->첫째로 닫아 사이클)."""
+    nodes = ", ".join(
+        f"(n{i}:Component {{canonical_name: $c{i}, _ontology_test: $tag}})" for i in range(len(names))
+    )
+    rels = [f"(n{i})-[:BROADER {{tag: 'CONFIRMED'}}]->(n{i + 1})" for i in range(len(names) - 1)]
+    if close:
+        rels.append(f"(n{len(names) - 1})-[:BROADER {{tag: 'CONFIRMED'}}]->(n0)")
+    return f"CREATE {nodes}, {', '.join(rels)}"
+
+
+def _names(names: list[str]) -> dict:
+    return {f"c{i}": n for i, n in enumerate(names)}
+
+
+def _broader_cycle(driver, schema) -> tuple[int, list]:
+    (rule,) = [r for r in build_rules(schema) if r.id == "BROADER_CYCLE"]
+    (result,) = run_rules(driver, [rule], sample_limit=50)
+    assert result.error is None, result.error
+    return result.count, result.samples
+
+
+def test_broader_cycle_counts_each_component_on_a_cycle_and_ignores_chains(driver):
+    schema = load_schema(_SCHEMA_PATH)
+    base, _ = _broader_cycle(driver, schema)
+    tag = uuid.uuid4().hex[:8]
+    two = [f"ZT_{tag}_a", f"ZT_{tag}_b"]
+    three = [f"ZT_{tag}_x", f"ZT_{tag}_y", f"ZT_{tag}_z"]
+    chain = [f"ZT_{tag}_p", f"ZT_{tag}_q", f"ZT_{tag}_r"]
+    with _created(driver, _chain_cypher(chain, close=False), **_names(chain)):
+        assert _broader_cycle(driver, schema)[0] == base  # chain is not a cycle
+        with _created(driver, _chain_cypher(two, close=True), **_names(two)):
+            count, samples = _broader_cycle(driver, schema)
+            assert count == base + 2
+            ids = {s["id"] for s in samples}
+            assert ids >= set(two) and not (ids & set(chain))
+            with _created(driver, _chain_cypher(three, close=True), **_names(three)):
+                count, samples = _broader_cycle(driver, schema)
+                assert count == base + 5
+                ids = {s["id"] for s in samples}
+                assert ids >= set(two) | set(three) and not (ids & set(chain))
+            assert _broader_cycle(driver, schema)[0] == base + 2
+    assert _broader_cycle(driver, schema)[0] == base
+
+
+def test_broader_cycle_self_loop_counts_and_depth_bound_is_20(driver):
+    schema = load_schema(_SCHEMA_PATH)
+    base, _ = _broader_cycle(driver, schema)
+    tag = uuid.uuid4().hex[:8]
+    with _created(
+        driver,
+        "CREATE (a:Component {canonical_name: $c, _ontology_test: $tag})"
+        "-[:BROADER {tag: 'CONFIRMED'}]->(a)",
+        c=f"ZT_{tag}_self",
+    ):
+        assert _broader_cycle(driver, schema)[0] == base + 1
+    # 20단 사이클은 잡히고 21단 사이클은 상한 밖이다(상수가 20임을 고정).
+    for size, expected in ((20, 20), (21, 0)):
+        names = [f"ZT_{tag}_{size}_{i}" for i in range(size)]
+        with _created(driver, _chain_cypher(names, close=True), **_names(names)):
+            assert _broader_cycle(driver, schema)[0] == base + expected
+
+
+def test_broader_cycle_ignores_cycles_of_other_relations(driver):
+    schema = load_schema(_SCHEMA_PATH)
+    base, _ = _broader_cycle(driver, schema)
+    tag = uuid.uuid4().hex[:8]
+    with _created(
+        driver,
+        "CREATE (a:Component {canonical_name: $a, _ontology_test: $tag})"
+        "-[:IN_DOMAIN {tag: 'CONFIRMED'}]->"
+        "(b:Component {canonical_name: $b, _ontology_test: $tag})"
+        "-[:IN_DOMAIN {tag: 'CONFIRMED'}]->(a)",
+        a=f"ZT_{tag}_a", b=f"ZT_{tag}_b",
+    ):
+        assert _broader_cycle(driver, schema)[0] == base

@@ -92,7 +92,7 @@ def test_main_writes_json_and_markdown_and_keeps_injected_driver_open(tmp_path, 
     assert driver.closed is False  # 주입된 driver는 CLI가 닫지 않는다
     report = json.loads(out.read_text(encoding="utf-8"))
     assert report["graph_generation"] == "gen-7"
-    assert report["schema_version"] == 1
+    assert report["schema_version"] == 2
     by_id = {r["id"]: r for r in report["rules"]}
     assert by_id["UNDECLARED_LABEL"]["count"] == 2
     assert by_id["UNDECLARED_LABEL"]["samples"] == [{"labels": ["Weird"], "id": "w-1"}]
@@ -504,7 +504,7 @@ def test_standalone_copy_works_with_explicit_schema(tmp_path):
                     driver=_FakeDriver(_responder))
 
     assert code == 0
-    assert json.loads(out.read_text(encoding="utf-8"))["schema_version"] == 1
+    assert json.loads(out.read_text(encoding="utf-8"))["schema_version"] == 2
 
 
 def test_mirrored_layout_copy_uses_its_own_default_schema(tmp_path):

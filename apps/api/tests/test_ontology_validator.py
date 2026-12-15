@@ -37,6 +37,8 @@ def test_expected_rule_ids_exist_and_are_unique(rules):
         "DOMAIN_RANGE:HAS_EVIDENCE", "DOMAIN_RANGE:SIMILAR_TO",
         "MISSING_KEY:Document", "DUPLICATE_KEY:Document",
         "MISSING_KEY:UnresolvedPage", "DUPLICATE_KEY:UnresolvedPage",
+        "DOMAIN_RANGE:IN_DOMAIN", "DOMAIN_RANGE:BROADER",
+        "MISSING_KEY:Domain", "DUPLICATE_KEY:Domain", "BROADER_CYCLE",
     }
     assert expected <= set(ids)
 
@@ -103,7 +105,7 @@ def test_constraint_rules_follow_schema_severity_and_params(rules):
     by = _by_id(rules)
     assert by["C-DOC-SOURCE-TYPE"].severity == "info"
     assert "n.source_type IS NULL" in by["C-DOC-SOURCE-TYPE"].count_query
-    assert by["C-REL-TAG"].params == {"values": ["EXTRACTED", "INFERRED"]}
+    assert by["C-REL-TAG"].params == {"values": ["EXTRACTED", "INFERRED", "CONFIRMED"]}
     assert "r.tag IS NULL OR NOT r.tag IN $values" in by["C-REL-TAG"].count_query
 
 
@@ -437,3 +439,27 @@ def test_read_generation():
     assert driver.access_modes == ["READ"]
     assert "GraphMeta" in driver.queries[0] and "'generation'" in driver.queries[0]
     assert read_generation(_FakeDriver(lambda text, params: [])) is None
+
+
+def test_broader_cycle_rule_structure(rules):
+    rule = _by_id(rules)["BROADER_CYCLE"]
+    assert rule.severity == "error"
+    assert rule.params == {}
+    assert rule.count_query == (
+        "MATCH (n:Component)-[:BROADER*1..20]->(n) RETURN count(DISTINCT n) AS c"
+    )
+    assert rule.sample_query == (
+        "MATCH (n:Component)-[:BROADER*1..20]->(n) "
+        "RETURN DISTINCT coalesce(n.id, n.canonical_name, n.external_id, n.key) AS id "
+        "ORDER BY id LIMIT $limit"
+    )
+    assert_read_only(rule.count_query)
+    assert_read_only(rule.sample_query)
+
+
+def test_broader_cycle_rule_is_skipped_when_schema_has_no_broader():
+    schema = parse_schema({
+        "version": 1, "classes": {"Component": {"key": "canonical_name"}},
+        "relations": {}, "constraints": [],
+    })
+    assert "BROADER_CYCLE" not in [r.id for r in build_rules(schema)]

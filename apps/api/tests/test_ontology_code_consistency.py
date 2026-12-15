@@ -7,6 +7,7 @@ import 없이 ast로만 읽으므로 neo4j/sqlalchemy가 없는 CI에서도 돈�
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
@@ -205,3 +206,109 @@ def test_owned_relation_lists_are_declared(schema):
     for var in ("_DOCUMENT_OWNED_OUTGOING", "_DOCUMENT_OWNED_INCOMING", "_BUCKET_OWNED_OUTGOING"):
         for rel in _module_literal(tree, var):
             assert rel in schema.relations, f"{var} references undeclared relation {rel}"
+
+
+# --- 스키마 v2: 투영기(app/ontology_review/projector.py)가 쓰는 라벨·관계 ---
+
+_PROJECTOR = _REPO / "apps" / "api" / "app" / "ontology_review" / "projector.py"
+_LABEL_RE = re.compile(r"\(\s*\w*\s*:\s*([A-Za-z_][A-Za-z0-9_]*)")
+_REL_RE = re.compile(r"\[\s*\w*\s*:\s*([A-Za-z_][A-Za-z0-9_]*(?:\s*\|\s*[A-Za-z_][A-Za-z0-9_]*)*)")
+
+
+def _cypher_strings(source: str) -> list[str]:
+    """모듈의 모든 문자열 상수(독스트링 제외) 중 Cypher 키워드가 든 것."""
+    tree = ast.parse(source)
+    doc_ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef, ast.ClassDef)) and ast.get_docstring(node):
+            doc_ids.add(id(node.body[0].value))
+    out = []
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and id(node) not in doc_ids:
+            if re.search(r"\b(MATCH|MERGE|UNWIND|CREATE)\b", node.value):
+                out.append(node.value)
+    return out
+
+
+def _labels_and_rels(strings: list[str]) -> tuple[set[str], set[str]]:
+    labels: set[str] = set()
+    rels: set[str] = set()
+    for text in strings:
+        labels.update(_LABEL_RE.findall(text))
+        for group in _REL_RE.findall(text):
+            rels.update(part.strip() for part in group.split("|"))
+    return labels, rels
+
+
+def test_projector_cypher_scan_actually_finds_things():
+    labels, rels = _labels_and_rels(_cypher_strings(_PROJECTOR.read_text(encoding="utf-8")))
+    # 빈 결과로 통과하는 거짓 음성을 막는다: 투영기는 정확히 이 라벨·관계를 쓴다.
+    assert labels == {"Component", "Domain"}
+    assert rels == {"IN_DOMAIN", "BROADER"}
+
+
+def test_projector_labels_and_relations_are_declared(schema):
+    labels, rels = _labels_and_rels(_cypher_strings(_PROJECTOR.read_text(encoding="utf-8")))
+    assert labels and rels
+    for label in labels:
+        assert label in schema.classes, f"projector uses undeclared label {label}"
+    for rel in rels:
+        assert rel in schema.relations, f"projector uses undeclared relation {rel}"
+
+
+def test_projector_cypher_has_no_interpolated_data():
+    tree = ast.parse(_PROJECTOR.read_text(encoding="utf-8"))
+    kw = re.compile(r"\b(MATCH|MERGE|UNWIND|CREATE|DELETE|RETURN|WHERE)\b")
+    fstrings = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.JoinedStr)
+        and any(isinstance(v, ast.Constant) and kw.search(str(v.value)) for v in n.values)
+    ]
+    assert not fstrings, "projector must not build Cypher with f-strings (all values are query parameters)"
+    assert not [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("format", "replace")
+        and isinstance(n.func.value, ast.Constant) and isinstance(n.func.value.value, str)
+        and re.search(r"\bMATCH\b", n.func.value.value)
+    ]
+
+
+def test_scan_helpers_catch_a_synthetic_undeclared_name(schema):
+    labels, rels = _labels_and_rels(["MATCH (a:Component)-[r:NOPE_REL {tag:'X'}]->(b:Ghost) RETURN r"])
+    assert labels == {"Component", "Ghost"} and rels == {"NOPE_REL"}
+    assert "Ghost" not in schema.classes and "NOPE_REL" not in schema.relations
+
+
+def test_schema_v2_declares_projection_vocabulary(schema):
+    assert schema.version == 2
+    assert schema.classes["Domain"].key == "key"
+    assert schema.relations["IN_DOMAIN"].from_labels == ("Component",)
+    assert schema.relations["IN_DOMAIN"].to_labels == ("Domain",)
+    assert schema.relations["BROADER"].from_labels == ("Component",)
+    assert schema.relations["BROADER"].to_labels == ("Component",)
+    (tag,) = [c for c in schema.constraints if c.id == "C-REL-TAG"]
+    assert tuple(tag.values) == ("EXTRACTED", "INFERRED", "CONFIRMED")
+
+
+def test_domain_has_a_unique_constraint():
+    constraints = _module_literal(_parse("neo4j_client.py"), "_CONSTRAINTS")
+    assert ("Domain", "key") in constraints
+
+
+def test_no_sync_path_owns_the_projected_relations():
+    """sync가 지우는 관계(소유 목록)에 IN_DOMAIN/BROADER가 들어가면 재sync가 투영 결과를 지운다."""
+    tree = _parse("neo4j_client.py")
+    for var in ("_DOCUMENT_OWNED_OUTGOING", "_DOCUMENT_OWNED_INCOMING", "_BUCKET_OWNED_OUTGOING"):
+        owned = set(_module_literal(tree, var))
+        assert owned, var
+        assert not owned & {"IN_DOMAIN", "BROADER"}, f"{var} would let a sync delete projected edges"
+
+
+def test_graph_code_has_no_unscoped_relationship_delete():
+    """app/graph의 DELETE는 소유 관계 교체(_replace_owned_edges_tx)와 레거시 PARENT_OF 정리뿐이어야 한다."""
+    deleters = {}
+    for path in sorted(_GRAPH_DIR.glob("*.py")):
+        n = len(re.findall(r"\bDELETE\b", path.read_text(encoding="utf-8")))
+        if n:
+            deleters[path.name] = n
+    assert set(deleters) == {"neo4j_client.py"}, deleters

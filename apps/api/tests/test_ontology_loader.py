@@ -25,19 +25,19 @@ def _base() -> dict:
     }
 
 
-def test_v1_schema_file_loads_and_matches_expected_shape():
+def test_v2_schema_file_loads_and_matches_expected_shape():
     schema = load_schema(_SCHEMA_PATH)
-    assert schema.version == 1
+    assert schema.version == 2
     assert set(schema.classes) == {
         "Document", "FailureBucket", "Component", "BusinessEntity",
-        "UnresolvedPage", "GraphMeta",
+        "UnresolvedPage", "GraphMeta", "Domain",
     }
     assert schema.classes["UnresolvedPage"].key == "external_id"
     assert schema.classes["UnresolvedPage"].kind == "placeholder"
     assert schema.classes["GraphMeta"].kind == "meta"
     assert set(schema.relations) == {
         "PARENT_OF", "HAS_COMPONENT", "MENTIONS_ENTITY", "REFERENCES",
-        "HAS_EVIDENCE", "SIMILAR_TO",
+        "HAS_EVIDENCE", "SIMILAR_TO", "IN_DOMAIN", "BROADER",
     }
     # PARENT_OF는 (부모)-[:PARENT_OF]->(자식 Document)로 저장된다.
     assert set(schema.relations["PARENT_OF"].from_labels) == {"Document", "UnresolvedPage"}

@@ -1,7 +1,8 @@
 # 지식 그래프(Neo4j) 온톨로지 — 단일 출처.
 # 코드(app/graph/*.py)와의 일치는 apps/api/tests/test_ontology_code_consistency.py가 강제한다.
 # 변경 방법: docs/ONTOLOGY_AUDIT.md
-version: 1
+# v2: Domain/IN_DOMAIN/BROADER와 tag=CONFIRMED(전문가 검수 투영, docs/ONTOLOGY_REVIEW.md) 추가.
+version: 2
 
 classes:
   Document:       { key: id }
@@ -10,6 +11,7 @@ classes:
   BusinessEntity: { key: id }
   UnresolvedPage: { key: external_id, kind: placeholder }  # 코퍼스에 없는 부모 페이지 자리표시
   GraphMeta:      { key: key, kind: meta }                 # generation 마커 등 운영 메타
+  Domain:         { key: key }                             # 전문가 검수 분야(투영기가 MERGE)
 
 relations:
   # 저장 방향이 뒤집혀 있다: (부모)-[:PARENT_OF]->(자식 Document)
@@ -19,6 +21,9 @@ relations:
   REFERENCES:      { from: [Document, FailureBucket], to: [Document] }
   HAS_EVIDENCE:    { from: [FailureBucket], to: [Document] }
   SIMILAR_TO:      { from: [FailureBucket], to: [FailureBucket] }
+  # 전문가 확정 사실(app/ontology_review/projector.py). tag='CONFIRMED'로만 만들어진다.
+  IN_DOMAIN:       { from: [Component], to: [Domain] }
+  BROADER:         { from: [Component], to: [Component] }   # (하위)-[:BROADER]->(상위)
 
 constraints:
   # info: 자리표시 Document는 정상적인 일시 상태다(Neo4jClient._merge_edges가 엣지 대상으로
@@ -28,6 +33,6 @@ constraints:
       property: source_type, severity: info }
   - { id: C-FB-NAME, kind: required_property, class: FailureBucket,
       property: bucket_name, severity: warn }
-  # 모든 관계는 tag(EXTRACTED|INFERRED)를 가져야 한다.
+  # 모든 관계는 tag(EXTRACTED|INFERRED|CONFIRMED)를 가져야 한다. CONFIRMED는 사람이 확정한 투영 관계.
   - { id: C-REL-TAG, kind: rel_property_in, property: tag,
-      values: [EXTRACTED, INFERRED], severity: warn }
+      values: [EXTRACTED, INFERRED, CONFIRMED], severity: warn }

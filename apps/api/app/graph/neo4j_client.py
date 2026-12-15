@@ -85,6 +85,7 @@ _CONSTRAINTS = [
     ("Component", "canonical_name"),
     ("BusinessEntity", "id"),
     ("UnresolvedPage", "external_id"),  # G01 — 없으면 MERGE/MATCH가 전체 레이블 스캔
+    ("Domain", "key"),  # 전문가 검수 투영기(ontology_review/projector.py)가 MERGE
 ]
 
 _HUB_DEGREE_THRESHOLD = 5000

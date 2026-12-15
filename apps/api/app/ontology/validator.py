@@ -172,7 +172,25 @@ def _ghost_rule() -> Rule:
     )
 
 
+# Cypher는 가변 길이 경로의 상한을 파라미터로 받지 못해 상수를 쿼리에 끼운다(코드 상수, 데이터 아님).
+BROADER_CYCLE_MAX_DEPTH = 20
+
+
+def _broader_cycle_rule() -> Rule:
+    match = f"MATCH (n:Component)-[:BROADER*1..{BROADER_CYCLE_MAX_DEPTH}]->(n)"
+    return Rule(
+        id="BROADER_CYCLE",
+        severity="error",
+        count_query=f"{match} RETURN count(DISTINCT n) AS c",
+        sample_query=f"{match} RETURN DISTINCT {_ident('n')} AS id ORDER BY id LIMIT $limit",
+    )
+
+
 def build_rules(schema: Schema) -> list[Rule]:
+    cycle = (
+        [_broader_cycle_rule()]
+        if "BROADER" in schema.relations and "Component" in schema.classes else []
+    )
     return [
         _undeclared_label_rule(schema),
         _undeclared_rel_rule(schema),
@@ -180,6 +198,7 @@ def build_rules(schema: Schema) -> list[Rule]:
         *_key_rules(schema),
         *_constraint_rules(schema),
         _ghost_rule(),
+        *cycle,
     ]
 
 

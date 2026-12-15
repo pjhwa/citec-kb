@@ -1,6 +1,9 @@
-"""Operator CLI: python -m app.ontology_review.cli generate [--dry-run] | experts add|remove|list.
+"""Operator CLI: python -m app.ontology_review.cli generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add|remove|list
+| project [--dry-run] | verify [--strict].
 
-Exit code 0 on success, 1 on OntologyError (message on stderr), 2 on usage errors (argparse).
+Exit codes: 0 ok, 1 error (message on stderr), 2 usage (argparse), 3 projection lock busy (nothing written),
+4 projection disabled (ONTOLOGY_PROJECT_ENABLED off; nothing written). `verify` exits 0 even when it finds
+differences unless --strict is given (then 1).
 """
 
 from __future__ import annotations
@@ -12,6 +15,7 @@ from dataclasses import asdict
 from typing import Optional, Sequence
 
 from app.db.session import session_scope
+from app.ontology_review import projector
 from app.ontology_review import service as svc
 from app.ontology_review.factory import build_proposers
 from app.ontology_review.proposers import generate_proposals
@@ -32,6 +36,10 @@ def build_parser() -> argparse.ArgumentParser:
     lg.add_argument("--llm", dest="llm", action="store_const", const=True,
                     help="use the LLM proposer (the default when ONTOLOGY_LLM_ENABLED is on; cannot enable a "
                          "disabled flag)")
+    pj = sub.add_parser("project", help="project confirmed facts onto Neo4j (needs ONTOLOGY_PROJECT_ENABLED)")
+    pj.add_argument("--dry-run", action="store_true", help="count what would change; read-only, allowed while the flag is off")
+    vf = sub.add_parser("verify", help="compare confirmed facts with the Neo4j CONFIRMED edges (read-only)")
+    vf.add_argument("--strict", action="store_true", help="exit 1 when differences exist")
     ex = sub.add_parser("experts", help="manage the per-domain expert roster")
     es = ex.add_subparsers(dest="experts_cmd", required=True)
     a = es.add_parser("add", help="register (or reactivate) an expert")
@@ -69,11 +77,58 @@ def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = F
     print(line)
 
 
+EXIT_LOCK_BUSY = 3
+EXIT_DISABLED = 4
+
+
+def _cmd_project(dry_run: bool) -> int:
+    if not dry_run and not projector.get_settings().ontology_project_enabled:
+        # Refuse before any connection is attempted, so the answer is the same with or without the neo4j package.
+        raise projector.ProjectionDisabled("ONTOLOGY_PROJECT_ENABLED is off; refusing to write (use --dry-run or verify)")
+    driver = projector.build_driver()
+    try:
+        rep = projector.project(driver, dry_run=dry_run)
+    finally:
+        driver.close()
+    if rep.skipped_lock:
+        print("skipped: another graph sync/projection holds the advisory lock; nothing written", file=sys.stderr)
+        return EXIT_LOCK_BUSY
+    head = "[dry-run] " if dry_run else ""
+    print(head + f"added={rep.added} removed={rep.removed} unchanged={rep.unchanged} "
+          f"domains_merged={rep.domains_merged} skipped_missing_component={rep.skipped_missing_component} "
+          f"skipped_unknown_domain={rep.skipped_unknown_domain} skipped_cycle={len(rep.skipped_cycle)} "
+          f"skipped_conflict={len(rep.skipped_conflict)}")
+    for label, names in (("missing_component", rep.missing_components), ("cycle", rep.skipped_cycle),
+                         ("conflict", rep.skipped_conflict)):
+        for name in names:
+            print(f"  {label}\t{name}")
+    return 0
+
+
+def _cmd_verify(strict: bool) -> int:
+    driver = projector.build_driver()
+    try:
+        rep = projector.verify(driver)
+    finally:
+        driver.close()
+    print(f"ok={str(rep.ok).lower()} missing_in_graph={len(rep.missing_in_graph)} "
+          f"extra_in_graph={len(rep.extra_in_graph)} unprojectable={len(rep.unprojectable)}")
+    for label, items in (("missing_in_graph", rep.missing_in_graph), ("extra_in_graph", rep.extra_in_graph),
+                         ("unprojectable", rep.unprojectable)):
+        for rel, child, target in items:
+            print(f"  {label}\t{rel}\t{child}\t{target}")
+    return 1 if strict and not rep.ok else 0
+
+
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "generate":
             _cmd_generate(args.dry_run, args.llm, args.retry_llm)
+        elif args.cmd == "project":
+            return _cmd_project(args.dry_run)
+        elif args.cmd == "verify":
+            return _cmd_verify(args.strict)
         elif args.experts_cmd == "add":
             e = svc.add_expert(args.domain, args.name, args.by or _default_actor())
             print(f"added\t{e['domain_key']}\t{e['principal_name']}")
@@ -85,6 +140,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 print(f"{e['domain_key']}\t{e['principal_name']}\t{e['added_by']}")
     except OntologyError as exc:
         print(f"error: {exc.detail}", file=sys.stderr)
+        return 1
+    except projector.ProjectionDisabled as exc:
+        print(f"disabled: {exc}", file=sys.stderr)
+        return EXIT_DISABLED
+    except projector.ProjectionError as exc:
+        print(f"error: {exc}", file=sys.stderr)
         return 1
     return 0
 
