@@ -162,3 +162,11 @@ confirmed ──(같은 subject에 새 상위 확정)──▶ superseded      (
 **알려진 한계 (12절 보강)**
 - 규칙 제안기는 분류 체계 키워드에 없는 컴포넌트(Redis, Kafka, F5, 3PAR, Cisco 등)에는 분야를 제안하지 못한다. 실제 시드 75개 중 28개만 분야가 제안된다. 이 공백을 메우는 것이 PR 3(LLM 제안기)의 목적이다.
 - 분류 체계 자체의 오탐(예: `Apache Kafka`→Middleware, `Docker`→Kubernetes)은 제안기가 그대로 물려받아 검수 큐에서 사람이 거른다.
+
+**LLM 제안기 세부 규칙 (PR 3)**
+- **닫힌 집합과 입력**: 규칙이 분야를 하나도 못 맞춘 컴포넌트만 대상으로 한다. 허용 분야 키는 코드의 분류 체계에서 가져오고(`성능` 제외) 프롬프트에 닫힌 집합으로 준다. 응답은 JSON 배열만 허용하고 보낸 컴포넌트(NFC 정확 일치)·허용 분야 키(또는 null)·0..1 신뢰도만 받는다. 컴포넌트나 분야는 모델 출력으로 생기지 않는다. 컴포넌트 이름·변형어는 데이터로 `BEGIN_DATA`/`END_DATA` 사이 한 줄 JSON에만 넣는다. **LLM 제공자에게 가는 데이터는 컴포넌트 이름과 변형어뿐**이다.
+- **마스터 스위치**: `ONTOLOGY_LLM_ENABLED`가 꺼져 있으면 `--llm`/`?llm=true`로도 켤 수 없다. `--no-llm`/`?llm=false`는 이번 실행만 끈다. `dry_run`은 LLM을 호출하지 않고 기록도 쓰지 않는다.
+- **물어본 기록**: 테이블 `ontology_llm_asks`(마이그레이션 0028), 키 `(subject, prompt_version)`, 컬럼 `model`, `outcome`(`proposed`/`null`/`discarded`), `asked_at`. 답이 **처리됐을 때만** 기록한다(유효한 분야 → `proposed`, null → `null`, 무효·목록 밖 항목 → `discarded`). 실패한 배치(예외·깨진 JSON·`LLMUnavailable`)의 컴포넌트, 응답에서 빠진 컴포넌트, 호출 상한·시간 제한으로 못 물어본 컴포넌트는 기록하지 않아 다음 실행에서 다시 시도한다. 같은 `prompt_version`에서는 기록된 컴포넌트와 열린 분야 제안이 있는 컴포넌트를 다시 묻지 않는다(미질문 컴포넌트를 이름순으로 이어서 처리하므로 잘린 실행이 굶지 않는다). 다시 묻기: `--retry-llm`/`retry_llm=true`, 또는 `prompt_version`을 올린다. 기록은 제안 저장과 같은 트랜잭션에서 UPSERT한다.
+- **3단계 생성**: (1) 짧은 읽기 세션으로 컴포넌트·열린 제안·물어본 기록을 읽는다, (2) LLM 제안기는 DB 연결·락 없이 호출한다, (3) 쓰기 트랜잭션에서 advisory lock을 잡고 열린 중복·반려 지문을 다시 검사한 뒤 제안과 기록을 저장한다.
+- **비용·안정 제한**: 온도 0, 실행당 `ONTOLOGY_LLM_MAX_CALLS`, 배치당 `ONTOLOGY_LLM_BATCH_SIZE`, 전체 `ONTOLOGY_LLM_DEADLINE_SECONDS`(새 호출을 시작하지 않을 뿐 진행 중 호출은 끝까지 기다린다), 연속 3개 배치 실패 시 LLM 단계 중단, 키·크레딧 오류(`LLMUnavailable`)면 즉시 중단. 어느 경우든 규칙 제안은 저장된다.
+- **제안 기록**: `proposer_kind='llm'`, `proposer_detail={model, prompt_version}`, `confidence`는 모델 자기 보고값, `evidence={rule: "llm_domain_classification", model, prompt_version, reason?}`(`reason`은 평문 200자 이내). **지문은 `(kind, subject, value)`와 고정 근거 `{rule: "llm_domain_classification"}`로만** 계산하므로 신뢰도·reason·모델·프롬프트 버전이 바뀌어도 반려된 제안이 되살아나지 않는다. 자동 확정은 없다.

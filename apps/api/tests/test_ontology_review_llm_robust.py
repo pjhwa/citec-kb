@@ -321,3 +321,55 @@ def test_cli_parser_retry_flag():
     p = cli.build_parser()
     assert p.parse_args(["generate"]).retry_llm is False
     assert p.parse_args(["generate", "--retry-llm"]).retry_llm is True
+
+
+# ---------------------------------------------------------------- closing round
+
+def test_deadline_boundary_exactly_at_deadline_makes_no_call():
+    ticks = iter([0.0, 250.0, 250.0, 250.0])
+    c = FakeClient([answer_all()])
+    p = mk(c, deadline_seconds=250, clock=lambda: next(ticks))
+    assert p.propose(comps("A1")) == []
+    assert c.calls == [] and p.last_stats["deadline_reached"] is True and p.last_stats["truncated"] is True
+
+
+def test_deadline_just_below_boundary_still_calls():
+    ticks = iter([0.0, 249.999, 249.999, 249.999])
+    c = FakeClient([answer_all()])
+    p = mk(c, deadline_seconds=250, clock=lambda: next(ticks))
+    assert len(p.propose(comps("A1"))) == 1 and p.last_stats["deadline_reached"] is False
+
+
+def test_unavailable_with_remaining_batches_is_truncated():
+    p = mk(FakeClient([LLMUnavailable("x")]), batch_size=1)
+    p.propose(comps("A1", "A2"))
+    assert p.last_stats["unavailable"] is True and p.last_stats["truncated"] is True
+
+
+def test_unavailable_on_last_batch_is_not_truncated():
+    p = mk(FakeClient([LLMUnavailable("x")]), batch_size=1)
+    p.propose(comps("A1"))
+    assert p.last_stats["unavailable"] is True and p.last_stats["truncated"] is False
+
+
+def test_model_id_length_guard():
+    LLMProposer(FakeClient([]), max_calls=1, batch_size=1, model_id="m" * 128, prompt_version="v")
+    with pytest.raises(ValueError):
+        LLMProposer(FakeClient([]), max_calls=1, batch_size=1, model_id="m" * 129, prompt_version="v")
+    with pytest.raises(ValueError):
+        LLMProposer(FakeClient([]), max_calls=1, batch_size=1, model_id="m", prompt_version="v" * 65)
+
+
+def test_factory_truncates_overlong_model_id(monkeypatch):
+    class Long(FakeClient):
+        model_id = "x" * 300
+
+    class S:
+        ontology_llm_enabled = True
+        ontology_llm_max_calls = 1
+        ontology_llm_batch_size = 1
+        ontology_llm_deadline_seconds = 30
+        llm_backend = "openrouter"
+
+    monkeypatch.setattr(factory, "build_llm_client", lambda s: Long([]))
+    assert factory.build_proposers(S())[1].model_id == "x" * 128

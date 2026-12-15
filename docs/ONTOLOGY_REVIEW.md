@@ -81,7 +81,7 @@ nonce와 판정은 **같은 행위자 이름**으로 묶인다(인증 켜짐이�
 CLI는 `apps/api`에서 실행한다: `python -m app.ontology_review.cli {generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add <domain> <name> [--by NAME] | experts remove <domain> <name> | experts list [<domain>]}`.
 종료 코드 0 성공, 1 `OntologyError`(메시지는 stderr), 2 사용법 오류.
 
-## 화면 (PR 2)
+## 화면
 
 - **`/ontology.html` (전문가용, 내비 "온톨로지 확정")** — 분야 탭(`GET /domains` + `GET /metrics`의 대기 건수 배지, 담당자 없는 분야는 ⚠). 기본 탭과 ★는 `GET /experts/mine`으로 확인한 내 담당 분야(인증 꺼짐이면 저장된 이름, 이름을 바꾸면 다시 조회), 없거나 조회에 실패하면 대기 건이 있는 첫 분야. 401이면 오류 옆에 `/login.html` 링크가 붙는다. 담당자 없는 분야는 상단 경고를 띄우고 그 분야의 판정 버튼을 끈다.
   - **검수 대기**: 문서 언급순 큐(30건씩, "더 보기"). 카드에 제안(`subject → 분야 X` / `subject ⊂ 상위 X`), 제안자 배지(규칙/LLM/사람, 신뢰도), 근거(맞은 키워드, `문서 언급 n` — 상한이면 `≥ n (상한)`, 포함 관계·주 분야). "근거 문서·이력"을 펼치면 `GET /proposals/{id}/context`로 문서 3건(제목은 `doc.html` 링크, 발췌 포함)을 지연 로드한다.
@@ -92,7 +92,7 @@ CLI는 `apps/api`에서 실행한다: `python -m app.ontology_review.cli {genera
 - **`/admin.html` › 지식 관리 › "온톨로지 확정" 탭(관리자)** — 분야별 상태 건수·담당자 수(담당자 없는 분야는 빨간 경고), 담당자 명단(추가 / 비활성화는 두 번 눌러 확인 / 비활성 포함 보기), 제안 생성("미리보기(dry-run)"와 "생성", 보고서 표시). 기능이 꺼져 있으면 안내 문구를 보인다.
 - 화면 코드는 DOM API(`textContent`)와 `esc()`만 사용한다. 컴포넌트·문서 제목·사유 등 모든 값은 텍스트로 렌더링된다.
 
-## LLM 제안기 (PR 3)
+## LLM 제안기
 
 규칙 제안기는 분류 체계 키워드에 없는 컴포넌트(Redis, Kafka, F5, 3PAR, Cisco 등)에 분야를 제안하지 못한다. LLM 제안기는 **규칙이 분야를 하나도 못 맞춘 컴포넌트에 한해** 분야 후보를 추가로 제안한다. 코드: `app/ontology_review/llm_proposer.py`.
 
@@ -116,7 +116,10 @@ curl -X POST ".../v1/ontology/generate?llm=false" -H "X-API-Key: <admin>"
 - **반려 후 재제안 방지**: LLM 제안의 지문은 `(kind, subject, value)`와 고정 근거 `{rule: "llm_domain_classification"}`로만 계산한다. 신뢰도·`reason`·모델·프롬프트 버전이 바뀌어도 반려된 제안이 되살아나지 않는다(모델을 바꿔도 마찬가지). 같은 컴포넌트에 **다른** 분야를 제안하면 새 제안이다.
 - **dry-run은 LLM을 호출하지 않는다.** 건수는 규칙 제안만 반영하고 보고서에 `llm: {"skipped_dry_run": true}`가 나온다. LLM 제안 건수를 미리 보는 방법은 없다(비용 때문).
 - **실패 동작**: 키·크레딧이 없거나 인증/결제 오류(`HTTP 401/402/403`, Fabrix `responseCode=401/402/403`, 또는 credit·quota·unauthorized·forbidden 등의 문구)면 `LLMUnavailable`로 LLM 단계만 즉시 중단하고(`unavailable=true`) 이미 얻은 결과와 규칙 제안은 그대로 저장한다. 그 밖의 호출 오류(타임아웃, 429, 5xx 등)나 깨진 응답은 그 배치만 건너뛰고(`batches_failed`) 다음 배치를 계속하되, **연속 3개 배치가 실패하면 LLM 단계를 중단**한다(`aborted_after_failures=true`, 남은 배치가 있으면 `truncated`). 응답이 아닌 예외는 `Exception` 단위로 잡으므로 호출 계층의 일반적 예외는 위처럼 처리되지만, 프로세스 종료·`KeyboardInterrupt` 같은 `BaseException`과 DB 오류(예: 저장 단계의 동시 생성 충돌은 `OntologyError` 409)는 잡지 않는다. 규칙 제안은 LLM 단계의 실패와 무관하게 저장된다.
-- **긴 실행과 DB 연결**: LLM 호출은 **DB 트랜잭션·advisory lock 밖에서** 한다(읽기 → LLM 호출 → 쓰기 순서; 호출 중에는 DB 연결을 잡지 않는다). 쓰기 단계에서 열린 중복·반려 지문을 다시 검사하므로, 그 사이 다른 실행이 같은 제안을 만들어도 중복으로 건너뛸 뿐 오류가 되지 않는다. 그래도 LLM 단계는 느릴 수 있다(호출 수 × 모델 지연): **CLI(`python -m app.ontology_review.cli generate`)로 실행하는 것을 권장**한다. API로 실행하면 프록시가 600초에 요청을 끊어도 서버의 작업은 계속될 수 있으므로 `ONTOLOGY_LLM_DEADLINE_SECONDS`를 그보다 충분히 작게 유지한다.
+- **긴 실행과 DB 연결**: LLM 호출은 **DB 트랜잭션·advisory lock 밖에서** 한다(읽기 → LLM 호출 → 쓰기 순서). 이는 CLI와 API 진입점에서 성립한다(호출 전에 DB 세션을 쓰지 않는다). `generate_proposals`를 직접 부르는 호출자가 이미 그 세션으로 쿼리했다면 그 연결은 호출 동안 계속 잡혀 있다. 쓰기 단계에서 열린 중복·반려 지문을 다시 검사하므로, 그 사이 다른 실행이 같은 제안을 만들어도 중복으로 건너뛸 뿐 오류가 되지 않는다.
+- **비용이 반복되는 경우**: 쓰기 단계가 실패하거나 롤백되면 이미 지불한 호출의 결과(제안과 물어본 기록)가 사라지므로 다음 실행이 같은 호출을 다시 하고 다시 과금된다. 동시에 두 실행을 돌리면 호출은 DB 락 밖에서 일어나므로 **둘 다 호출 비용을 낸다**(쓰기는 advisory lock으로 직렬화되어 중복 제안은 만들어지지 않는다). 동시 실행은 피한다.
+- **최대 소요 시간**: 최악의 경우 `ONTOLOGY_LLM_DEADLINE_SECONDS` + 진행 중이던 호출 1회다. 어댑터의 호출 타임아웃은 120초이지만 httpx의 단계별(연결/읽기 등) 시간 제한이라 호출 전체의 상한이 아니다. 기본값 300이면 API 프록시 제한(600초) 안에 들어오지만 3600에 가까운 값은 그렇지 않다. LLM 단계는 느릴 수 있으므로(호출 수 × 모델 지연) **긴 실행은 CLI(`python -m app.ontology_review.cli generate`)로 한다.** API로 실행하면 프록시가 요청을 끊어도 서버의 작업은 계속될 수 있다.
+- **무효한 분야 제안도 "물어봄"으로 기록된다**: LLM이 비활성·미등록 분야를 골라 `skipped_unknown_domain`이 되거나 열린 중복·반려 지문으로 건너뛴 컴포넌트도 처리된 답으로 기록되어 같은 `prompt_version`에서는 다시 묻지 않는다(같은 프롬프트는 같은 답을 낼 가능성이 높아 호출만 낭비하기 때문). 분야를 다시 활성화한 뒤 다시 받으려면 `--retry-llm`을 쓴다.
 - 기존 호출 경로를 그대로 감싼다: `app/llm_chat.py::chat_complete`(RAG와 같은 동기 호출). 백엔드는 `Settings.llm_backend`가 정한다: `COMPANY_*` Fabrix 설정이 모두 있으면 Fabrix, 아니면 `OPENROUTER_API_KEY`가 있으면 OpenRouter, 둘 다 없으면 없음. 기록되는 모델 id는 OpenRouter이면 `config/models.json` 프로필의 `openrouter_id`(`Settings.openrouter_model_id`), Fabrix이면 `COMPANY_MODEL_ID`다.
 
 **보고서(`generate` 출력/응답의 `llm`)**: `calls`, `batches_failed`, `discarded_items`(검증 탈락 항목), `no_domain`(모델이 null로 답함), `truncated`, `deadline_reached`, `aborted_after_failures`, `unavailable`, `excluded`(이미 열린 제안이 있어 건너뜀), `skipped_already_asked`(이미 물어봄), `skipped_oversized`, `skipped_collision`(NFC로 같아지는 이름 중 첫 번째만 보냄), `proposed`. LLM 제안기가 구성되지 않았으면 `llm` 항목 자체가 없다(기존 응답과 동일).

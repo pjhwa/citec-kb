@@ -31,6 +31,8 @@ logger = logging.getLogger("citec.ontology_review.llm")
 PROMPT_VERSION = "ontology-domain-v1"
 RULE_NAME = "llm_domain_classification"
 MAX_BATCH_SIZE = 50
+MAX_MODEL_ID_LEN = 128  # ontology_llm_asks.model
+MAX_PROMPT_VERSION_LEN = 64  # ontology_llm_asks.prompt_version
 MAX_NAME_LEN = 200
 MAX_VARIANTS = 8
 MAX_REASON_LEN = 200
@@ -241,6 +243,11 @@ class LLMProposer:
                  deadline_seconds: Optional[float] = None, clock: Callable[[], float] = time.monotonic) -> None:
         if max_calls < 0:
             raise ValueError("max_calls must be >= 0")
+        # column sizes of ontology_llm_asks: an over-long value must fail here, not as a DataError in the write
+        # phase after the calls were already paid
+        if len(model_id) > MAX_MODEL_ID_LEN or len(prompt_version) > MAX_PROMPT_VERSION_LEN:
+            raise ValueError(f"model_id must be <= {MAX_MODEL_ID_LEN} and prompt_version <= "
+                             f"{MAX_PROMPT_VERSION_LEN} characters")
         if not 1 <= batch_size <= MAX_BATCH_SIZE:
             raise ValueError(f"batch_size must be 1..{MAX_BATCH_SIZE}")
         self.client = client
@@ -298,6 +305,8 @@ class LLMProposer:
                                            max_tokens=min(4096, 200 + 120 * len(batch)))
             except LLMUnavailable as exc:
                 stats["unavailable"] = True
+                if n + 1 < len(batches):
+                    stats["truncated"] = True
                 logger.warning("ontology LLM stage stopped: %s", exc)
                 break
             except Exception as exc:  # noqa: BLE001 - one failed batch must not break the run
@@ -325,6 +334,9 @@ class LLMProposer:
             consecutive_failures = 0
             stats["discarded_items"] += discarded
             stats["no_domain"] += no_domain
+            # Recorded as asked even if generate later skips the draft (inactive domain -> skipped_unknown_domain,
+            # open duplicate, rejected fingerprint): the model's answer was processed and re-asking the same prompt
+            # would give the same suggestion. Re-ask on purpose with retry_llm or a prompt_version bump.
             asks.update(outcomes)
             for canonical, domain, conf, reason in items:
                 evidence: dict[str, Any] = {"rule": RULE_NAME, "model": self.model_id,

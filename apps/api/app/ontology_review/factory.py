@@ -5,7 +5,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Optional
 
-from app.ontology_review.llm_proposer import PROMPT_VERSION, LLMProposer, build_llm_client
+from app.ontology_review.llm_proposer import MAX_MODEL_ID_LEN, PROMPT_VERSION, LLMProposer, build_llm_client
 from app.ontology_review.proposers import Proposer, RuleProposer
 
 logger = logging.getLogger("citec.ontology_review.factory")
@@ -25,5 +25,5 @@ def build_proposers(settings: Any, *, use_llm: Optional[bool] = None) -> list[Pr
     proposers.append(LLMProposer(
         client, max_calls=settings.ontology_llm_max_calls, batch_size=settings.ontology_llm_batch_size,
         deadline_seconds=settings.ontology_llm_deadline_seconds,
-        model_id=str(getattr(client, "model_id", "unknown")), prompt_version=PROMPT_VERSION))
+        model_id=str(getattr(client, "model_id", "unknown"))[:MAX_MODEL_ID_LEN], prompt_version=PROMPT_VERSION))
     return proposers
