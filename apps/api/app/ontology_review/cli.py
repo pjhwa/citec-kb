@@ -1,8 +1,10 @@
 """Operator CLI: python -m app.ontology_review.cli generate [--dry-run] [--no-llm|--llm] [--retry-llm] | experts add|remove|list
-| project [--dry-run] | verify [--strict].
+| project [--dry-run] [--yes] [--allow-large-removal] | verify [--strict].
 
 Exit codes: 0 ok, 1 error (message on stderr), 2 usage (argparse), 3 projection lock busy (nothing written),
-4 projection disabled (ONTOLOGY_PROJECT_ENABLED off; nothing written). `verify` exits 0 even when it finds
+4 projection disabled (ONTOLOGY_PROJECT_ENABLED off; nothing written),
+5 removal guard (nothing written; --allow-large-removal overrides). `project` without --yes prints the targets and the
+plan and exits 2 without writing. `verify` exits 0 even when it finds
 differences unless --strict is given (then 1).
 """
 
@@ -38,8 +40,11 @@ def build_parser() -> argparse.ArgumentParser:
                          "disabled flag)")
     pj = sub.add_parser("project", help="project confirmed facts onto Neo4j (needs ONTOLOGY_PROJECT_ENABLED)")
     pj.add_argument("--dry-run", action="store_true", help="count what would change; read-only, allowed while the flag is off")
+    pj.add_argument("--yes", action="store_true", help="apply the plan (without it: print targets and plan, exit 2)")
+    pj.add_argument("--allow-large-removal", dest="allow_large_removal", action="store_true",
+                    help="allow removing most/all existing CONFIRMED edges (default: abort with exit 5)")
     vf = sub.add_parser("verify", help="compare confirmed facts with the Neo4j CONFIRMED edges (read-only)")
-    vf.add_argument("--strict", action="store_true", help="exit 1 when differences exist")
+    vf.add_argument("--strict", action="store_true", help="exit 1 when differences or invalid confirmed rows exist")
     ex = sub.add_parser("experts", help="manage the per-domain expert roster")
     es = ex.add_subparsers(dest="experts_cmd", required=True)
     a = es.add_parser("add", help="register (or reactivate) an expert")
@@ -77,47 +82,83 @@ def _cmd_generate(dry_run: bool, llm: Optional[bool] = None, retry_llm: bool = F
     print(line)
 
 
+EXIT_USAGE = 2
 EXIT_LOCK_BUSY = 3
 EXIT_DISABLED = 4
+EXIT_GUARD = 5
 
 
-def _cmd_project(dry_run: bool) -> int:
+def _print_targets() -> None:
+    st = projector.get_settings()
+    print(f"neo4j: {projector.neo4j_target(st.neo4j_uri)}")
+    print(f"postgres: {projector.postgres_target(st.database_url)}")
+
+
+def _counts_line(rep, head: str = "") -> str:
+    return (head + f"added={rep.added} removed={rep.removed} unchanged={rep.unchanged} "
+            f"domains_merged={rep.domains_merged} skipped_missing_component={rep.skipped_missing_component} "
+            f"skipped_unknown_domain={rep.skipped_unknown_domain} skipped_cycle={len(rep.skipped_cycle)} "
+            f"skipped_conflict={len(rep.skipped_conflict)}")
+
+
+def _print_skips(rep) -> None:
+    for label, names in (("missing_component", rep.missing_components), ("cycle", rep.skipped_cycle),
+                         ("conflict", rep.skipped_conflict)):
+        for name in names:
+            print(f"  {label}\t{name}")
+
+
+def _cmd_project(dry_run: bool, yes: bool, allow_large_removal: bool) -> int:
     if not dry_run and not projector.get_settings().ontology_project_enabled:
         # Refuse before any connection is attempted, so the answer is the same with or without the neo4j package.
         raise projector.ProjectionDisabled("ONTOLOGY_PROJECT_ENABLED is off; refusing to write (use --dry-run or verify)")
+    _print_targets()
     driver = projector.build_driver()
     try:
-        rep = projector.project(driver, dry_run=dry_run)
+        plan = projector.project(driver, dry_run=True, allow_large_removal=allow_large_removal)
+        if dry_run:
+            print(_counts_line(plan, "[dry-run] "))
+            _print_skips(plan)
+            if plan.guard_blocked:
+                print(f"WARNING: {plan.guard_message}")
+                print("(a real run would stop with exit 5 unless --allow-large-removal is given)")
+            return 0
+        print("plan: " + _counts_line(plan))
+        if plan.guard_blocked:
+            print(f"WARNING: {plan.guard_message}")
+        if not yes:
+            print("nothing written: re-run with --yes to apply this plan (check the targets above first)", file=sys.stderr)
+            return EXIT_USAGE
+        rep = projector.project(driver, allow_large_removal=allow_large_removal)
     finally:
         driver.close()
     if rep.skipped_lock:
         print("skipped: another graph sync/projection holds the advisory lock; nothing written", file=sys.stderr)
         return EXIT_LOCK_BUSY
-    head = "[dry-run] " if dry_run else ""
-    print(head + f"added={rep.added} removed={rep.removed} unchanged={rep.unchanged} "
-          f"domains_merged={rep.domains_merged} skipped_missing_component={rep.skipped_missing_component} "
-          f"skipped_unknown_domain={rep.skipped_unknown_domain} skipped_cycle={len(rep.skipped_cycle)} "
-          f"skipped_conflict={len(rep.skipped_conflict)}")
-    for label, names in (("missing_component", rep.missing_components), ("cycle", rep.skipped_cycle),
-                         ("conflict", rep.skipped_conflict)):
-        for name in names:
-            print(f"  {label}\t{name}")
+    print(_counts_line(rep))
+    _print_skips(rep)
     return 0
 
 
 def _cmd_verify(strict: bool) -> int:
+    _print_targets()
     driver = projector.build_driver()
     try:
         rep = projector.verify(driver)
     finally:
         driver.close()
     print(f"ok={str(rep.ok).lower()} missing_in_graph={len(rep.missing_in_graph)} "
-          f"extra_in_graph={len(rep.extra_in_graph)} unprojectable={len(rep.unprojectable)}")
+          f"extra_in_graph={len(rep.extra_in_graph)} unprojectable={len(rep.unprojectable)} "
+          f"unprojectable_invalid={rep.invalid_count}")
     for label, items in (("missing_in_graph", rep.missing_in_graph), ("extra_in_graph", rep.extra_in_graph),
                          ("unprojectable", rep.unprojectable)):
         for rel, child, target in items:
             print(f"  {label}\t{rel}\t{child}\t{target}")
-    return 1 if strict and not rep.ok else 0
+    for rel, child, target, reason in rep.unprojectable_invalid:
+        print(f"  unprojectable_invalid\t{rel}\t{child}\t{target}\t{reason}")
+    if rep.invalid_count > len(rep.unprojectable_invalid):
+        print(f"  (+{rep.invalid_count - len(rep.unprojectable_invalid)} more invalid rows not listed)")
+    return 1 if strict and (not rep.ok or rep.invalid_count > 0) else 0
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
@@ -126,7 +167,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.cmd == "generate":
             _cmd_generate(args.dry_run, args.llm, args.retry_llm)
         elif args.cmd == "project":
-            return _cmd_project(args.dry_run)
+            return _cmd_project(args.dry_run, args.yes, args.allow_large_removal)
         elif args.cmd == "verify":
             return _cmd_verify(args.strict)
         elif args.experts_cmd == "add":
@@ -141,6 +182,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     except OntologyError as exc:
         print(f"error: {exc.detail}", file=sys.stderr)
         return 1
+    except projector.ProjectionGuardError as exc:
+        print(f"aborted: {exc}", file=sys.stderr)
+        return EXIT_GUARD
     except projector.ProjectionDisabled as exc:
         print(f"disabled: {exc}", file=sys.stderr)
         return EXIT_DISABLED

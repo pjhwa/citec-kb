@@ -291,7 +291,7 @@ def test_non_confirmed_relationships_are_never_touched(driver, g, enabled):
     from app.db.session import session_scope
     with session_scope() as s:
         s.execute(text("UPDATE ontology_proposals SET status='revoked' WHERE id=:i"), {"i": pid})
-    rep = _project(driver)
+    rep = _project(driver, allow_large_removal=True)  # last confirmed fact: needs the override
     assert rep.removed == 1 and g.rel_snapshot() == before
 
 
@@ -673,3 +673,64 @@ class _SpyTx:
         if self._spy._fail_on and self._spy._fail_on in t:
             raise RuntimeError("injected failure")
         return self._tx.run(q, *a, **kw)
+
+
+def test_revoking_an_in_domain_only_fact_removes_the_edge(driver, g, enabled):
+    g.comp("A", "B")
+    _lex(g, "A", "B")
+    keep = _mk(g, "component_domain", "B", "Database", domain="Database", status="proposed")
+    gone = _mk(g, "component_domain", "A", "Linux", domain="Linux", status="proposed")
+    _verdict(keep)
+    _verdict(gone)
+    _project(driver)
+    assert g.confirmed() == {("IN_DOMAIN", "B", "Database"), ("IN_DOMAIN", "A", "Linux")}
+    _verdict(gone, "revoke", rationale="철회")
+    rep = _project(driver)
+    assert (rep.added, rep.removed, rep.unchanged) == (0, 1, 1)
+    assert g.confirmed() == {("IN_DOMAIN", "B", "Database")}
+
+
+def test_subject_matching_is_exact_string_not_case_or_nfc_folded(driver, g, enabled):
+    import unicodedata
+
+    nfc = "한글컴포넌트"
+    assert unicodedata.normalize("NFD", nfc) != nfc
+    with driver.session() as s:
+        for name in (g.n("Oracle"), g.n(nfc)):
+            s.run("CREATE (:Component {canonical_name: $n, _ontology_test: $tag})", n=name, tag=g.tag).consume()
+    _mk(g, "component_domain", "oracle", "Database", domain="Database")  # case differs
+    _mk(g, "component_domain", unicodedata.normalize("NFD", nfc), "Database", domain="Database")  # NFD vs NFC
+    rep = _project(driver)
+    assert rep.added == 0 and rep.skipped_missing_component == 2
+    assert sorted(rep.missing_components) == sorted([g.n("oracle"), g.n(unicodedata.normalize("NFD", nfc))])
+    assert g.confirmed() == set()
+    assert g.run("MATCH (c:Component) WHERE c.canonical_name IN $n RETURN c",
+                 n=[g.n("oracle"), g.n(unicodedata.normalize("NFD", nfc))]) == []
+
+
+def test_empty_postgres_state_cannot_wipe_the_graph_without_override(driver, g, enabled):
+    g.comp("A", "B")
+    pid = _mk(g, "component_broader", "A", "B")
+    _project(driver)
+    snap = g.rel_snapshot()
+    from app.db.session import session_scope
+    with session_scope() as s:  # simulate an empty / wrong Postgres
+        s.execute(text("UPDATE ontology_proposals SET status='proposed' WHERE id=:i"), {"i": pid})
+    with pytest.raises(proj.ProjectionGuardError):
+        _project(driver)
+    assert g.rel_snapshot() == snap
+    dry = _project(driver, dry_run=True)
+    assert dry.guard_blocked is True and g.rel_snapshot() == snap
+    rep = _project(driver, allow_large_removal=True)
+    assert rep.removed == 1 and g.confirmed() == set()
+
+
+def test_verify_reports_invalid_confirmed_rows_against_real_graph(driver, g, enabled):
+    g.comp("A", "B", "C")
+    _mk(g, "component_broader", "A", "B")
+    _mk(g, "component_broader", "B", "A")
+    _mk(g, "component_broader", "C", "B")
+    v = proj.verify(driver)
+    assert v.invalid_count == 2
+    assert sorted((c, t, r) for _rel, c, t, r in v.unprojectable_invalid) == sorted(
+        [(g.n("A"), g.n("B"), "cycle"), (g.n("B"), g.n("A"), "cycle")])

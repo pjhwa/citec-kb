@@ -70,7 +70,7 @@ docker compose exec -T api rm -f /tmp/ontology_audit.py /tmp/ontology_schema.yam
 | `MISSING_KEY:<Class>` | 클래스의 키 속성이 없는 노드 | warn |
 | `DUPLICATE_KEY:<Class>` | 키 값이 중복. 건수는 **중복된 키 값의 개수**이지 잉여 노드 수가 아니다 | error |
 | `C-*` | `schema.yaml`의 `constraints` | 선언된 severity |
-| `BROADER_CYCLE` | `(Component)-[:BROADER*1..20]->(자기 자신)`인 컴포넌트(사이클 위의 컴포넌트 수, 자기 참조 포함). 깊이 상한은 `validator.BROADER_CYCLE_MAX_DEPTH`(20)이며 그보다 긴 사이클은 이 규칙으로 못 잡는다. 샘플은 컴포넌트 이름. 스키마에 `BROADER`와 `Component`가 선언돼 있을 때만 생긴다 | error |
+| `BROADER_CYCLE` | `(Component)-[:BROADER*1..20]->(자기 자신)`인 컴포넌트(사이클 위의 컴포넌트 수, 자기 참조 포함). 깊이 상한은 `validator.BROADER_CYCLE_MAX_DEPTH`(20)이며 **21단 이상의 사이클은 이 규칙으로 못 잡는다**(투영기는 깊이와 무관하게 사이클을 건너뛴다). 샘플은 컴포넌트 이름. 스키마에 `BROADER`와 `Component`가 선언돼 있을 때만 생긴다 | error |
 | `GHOST_NODE` | `source_type` NULL, 단일 `Document` 라벨, 관계 0개 (`ghost_node_audit.py`와 같은 조건 — DB 테스트가 두 정의가 갈라지지 않는지 확인) | warn |
 
 한 노드가 여러 규칙에 걸릴 수 있다. 예를 들어 유령 노드는 `GHOST_NODE`이면서 `C-DOC-SOURCE-TYPE`에도 잡힌다.

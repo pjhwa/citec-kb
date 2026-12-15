@@ -35,6 +35,10 @@ BROADER = "BROADER"
 PROJECTED_RELATIONS = (IN_DOMAIN, BROADER)
 _KIND_TO_REL = {"component_domain": IN_DOMAIN, "component_broader": BROADER}
 _TIMEOUT_S = 60.0
+# Removal guard: an empty/wrong Postgres read must not silently wipe the CONFIRMED edges of the graph.
+REMOVAL_FLOOR = 10  # removals must exceed this ...
+REMOVAL_FRACTION = 0.5  # ... AND this fraction of the existing CONFIRMED edges to be blocked
+INVALID_LIST_CAP = 20  # verify lists at most this many invalid confirmed rows (the count is complete)
 
 
 class ProjectionError(RuntimeError):
@@ -43,6 +47,10 @@ class ProjectionError(RuntimeError):
 
 class ProjectionDisabled(ProjectionError):
     """ONTOLOGY_PROJECT_ENABLED is off and a write was requested."""
+
+
+class ProjectionGuardError(ProjectionError):
+    """Planned removals look like a wrong/empty Postgres read; nothing was written."""
 
 
 class DesiredEdge(NamedTuple):
@@ -79,6 +87,9 @@ class ProjectionReport:
     skipped_cycle: list[str] = field(default_factory=list)
     skipped_conflict: list[str] = field(default_factory=list)
     dry_run: bool = False
+    guard_blocked: bool = False
+    guard_message: str = ""
+    invalid_skipped: list[tuple[str, str, str, str]] = field(default_factory=list)  # (rel, child, target, reason)
 
 
 @dataclass
@@ -87,6 +98,8 @@ class VerifyReport:
     extra_in_graph: list[tuple[str, str, str]] = field(default_factory=list)
     unprojectable: list[tuple[str, str, str]] = field(default_factory=list)  # confirmed, but Component node absent
     ok: bool = True
+    invalid_count: int = 0  # confirmed rows skipped as invalid (cycle / conflict / unknown domain)
+    unprojectable_invalid: list[tuple[str, str, str, str]] = field(default_factory=list)  # capped, with reason
 
 
 # ------------------------------------------------------------------ Cypher (fixed text; data only via parameters)
@@ -201,6 +214,7 @@ def _screen(state: DesiredState, present: Optional[set[str]], report: Projection
     for e in state.edges:
         if e.rel == IN_DOMAIN and e.target not in known_domains:
             report.skipped_unknown_domain += 1
+            report.invalid_skipped.append((e.rel, e.child, e.target, "unknown_domain"))
             continue
         edges.append(e)
 
@@ -210,11 +224,15 @@ def _screen(state: DesiredState, present: Optional[set[str]], report: Projection
             by_child.setdefault(e.child, set()).add(e.target)
     conflicts = {c for c, ps in by_child.items() if len(ps) > 1}
     report.skipped_conflict = sorted(conflicts)
+    report.invalid_skipped += [(e.rel, e.child, e.target, "conflict")
+                               for e in edges if e.rel == BROADER and e.child in conflicts]
     edges = [e for e in edges if not (e.rel == BROADER and e.child in conflicts)]
 
     parents = {e.child: e.target for e in edges if e.rel == BROADER}
     cyc = _cycle_members(parents)
     report.skipped_cycle = sorted(cyc)
+    report.invalid_skipped += [(e.rel, e.child, e.target, "cycle")
+                               for e in edges if e.rel == BROADER and e.child in cyc]
     edges = [e for e in edges if not (e.rel == BROADER and e.child in cyc)]
 
     if present is None:
@@ -237,6 +255,20 @@ def _component_names(state: DesiredState) -> list[str]:
     names = {e.child for e in state.edges}
     names.update(e.target for e in state.edges if e.rel == BROADER)
     return sorted(names)
+
+
+def _removal_blocked(existing_total: int, removals: int, desired_total: int) -> bool:
+    """True when the plan removes so much that a wrong/empty Postgres read is the likelier explanation."""
+    if existing_total <= 0 or removals <= 0:
+        return False
+    if desired_total == 0:
+        return True
+    return removals > REMOVAL_FLOOR and removals > REMOVAL_FRACTION * existing_total
+
+
+def _guard_message(removals: int, existing_total: int) -> str:
+    return (f"제거 {removals}건 / 기존 {existing_total}건 — Postgres 읽기가 비었거나 잘못된 DB일 수 있습니다. "
+            "의도한 제거(예: 마지막 확정 철회)라면 --allow-large-removal로 다시 실행하세요.")
 
 
 def _make_plan(
@@ -302,15 +334,24 @@ def _apply_tx(tx, plan: Plan, projected_at: str) -> None:
             tx.run(_MERGE_BY_REL[rel], rows=new, projected_at=projected_at)
 
 
-def project_state(driver, state: DesiredState, *, dry_run: bool = False, now: Optional[datetime] = None) -> ProjectionReport:
+def project_state(
+    driver, state: DesiredState, *, dry_run: bool = False, allow_large_removal: bool = False,
+    now: Optional[datetime] = None,
+) -> ProjectionReport:
     """Diff `state` against the graph and apply the difference (no lock, no flag — see `project`)."""
     report = ProjectionReport(dry_run=dry_run)
     try:
         present, graph_domains, existing = _read_graph(driver, _component_names(state))
         desired = _screen(state, present, report)
         plan = _make_plan(desired, existing, state.domains, graph_domains, report)
+        if _removal_blocked(len(existing), len(plan.remove), len(desired)):
+            report.guard_blocked = True
+            report.guard_message = _guard_message(len(plan.remove), len(existing))
         if dry_run:
             return report
+        if report.guard_blocked and not allow_large_removal:
+            raise ProjectionGuardError(report.guard_message)
+        report.guard_blocked = False
         _ensure_constraints(driver)  # Domain.key uniqueness (idempotent) before any Domain MERGE
         if not (plan.add or plan.remove or plan.dedupe or plan.domains):
             return report
@@ -347,7 +388,8 @@ def verify_state(driver, state: DesiredState) -> VerifyReport:
     extra = sorted((have - want) | dup)
     return VerifyReport(
         missing_in_graph=missing, extra_in_graph=extra, unprojectable=sorted(projectable),
-        ok=not missing and not extra,
+        ok=not missing and not extra, invalid_count=len(scratch.invalid_skipped),
+        unprojectable_invalid=sorted(scratch.invalid_skipped)[:INVALID_LIST_CAP],
     )
 
 
@@ -359,7 +401,9 @@ def _bind_of(session_factory):
     return (getattr(session_factory, "kw", None) or {}).get("bind") or get_engine()
 
 
-def project(driver, session_factory=None, *, dry_run: bool = False) -> ProjectionReport:
+def project(
+    driver, session_factory=None, *, dry_run: bool = False, allow_large_removal: bool = False
+) -> ProjectionReport:
     if not dry_run and not get_settings().ontology_project_enabled:
         raise ProjectionDisabled("ONTOLOGY_PROJECT_ENABLED is off; refusing to write (use --dry-run or verify)")
     try:
@@ -367,7 +411,7 @@ def project(driver, session_factory=None, *, dry_run: bool = False) -> Projectio
     except Exception as exc:  # noqa: BLE001
         raise ProjectionError(f"Postgres read failed: {type(exc).__name__}: {exc}") from exc
     if dry_run:
-        return project_state(driver, state, dry_run=True)
+        return project_state(driver, state, dry_run=True, allow_large_removal=allow_large_removal)
 
     # Dedicated connection that holds the session-level advisory lock for the whole write (as sync_cli does);
     # Postgres releases it by itself if this process dies.
@@ -380,7 +424,7 @@ def project(driver, session_factory=None, *, dry_run: bool = False) -> Projectio
         lock_conn.close()
         return ProjectionReport(skipped_lock=True)
     try:
-        return project_state(driver, state)
+        return project_state(driver, state, allow_large_removal=allow_large_removal)
     finally:
         try:
             lock_conn.exec_driver_sql("SELECT pg_advisory_unlock(%s)", (_ADVISORY_LOCK_KEY,))
@@ -405,3 +449,33 @@ def build_driver():
         raise ProjectionError("neo4j package not installed (it is in requirements.txt, not requirements-ci.txt)") from exc
     s = get_settings()
     return GraphDatabase.driver(s.neo4j_uri, auth=(s.neo4j_username, s.neo4j_password))
+
+
+def neo4j_target(uri: str) -> str:
+    """`host:port` of a Neo4j URI; userinfo, path, query and fragment are never included."""
+    from urllib.parse import urlsplit
+
+    try:
+        parts = urlsplit(uri or "")
+        host, port = parts.hostname, parts.port
+    except ValueError:
+        return "unparseable"
+    if not host or not parts.scheme:
+        return "unparseable"
+    host = f"[{host}]" if ":" in host else host
+    return f"{host}:{port or 7687}"
+
+
+def postgres_target(url: str) -> str:
+    """`host:port/dbname` of a SQLAlchemy/libpq URL, without credentials or query."""
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    try:
+        u = make_url(url)
+    except ArgumentError:
+        return "unparseable"
+    if not u.host:
+        return "unparseable"
+    host = f"[{u.host}]" if ":" in u.host else u.host
+    return f"{host}:{u.port or 5432}/{u.database or ''}"
