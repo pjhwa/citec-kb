@@ -21,7 +21,7 @@ GRAPH_NEO4J_TEST_URI=bolt://... GRAPH_NEO4J_TEST_PASSWORD=... \
 
 | 옵션 | 설명 |
 |---|---|
-| `--schema <path>` | 기본 `ontology/schema.yaml` |
+| `--schema <path>` | 기본 `<저장소>/ontology/schema.yaml`. 저장소 구조 밖에서 스크립트만 복사해 실행할 때는 **필수** |
 | `--out <path>` | JSON 리포트 경로. **기본값은 현재 디렉터리 기준** `artifacts/ontology_audit_<ts>.json` (`apps/api`에서 실행하면 `apps/api/artifacts/...`). `.md` 확장자는 거부한다 — 같은 이름의 마크다운 리포트가 함께 생성되기 때문이다 |
 | `--sample-limit N` | 규칙당 샘플 상한 (기본 20) |
 | `--timeout S` | 쿼리당 서버측 타임아웃(초, 기본 60) |
@@ -30,6 +30,36 @@ GRAPH_NEO4J_TEST_URI=bolt://... GRAPH_NEO4J_TEST_PASSWORD=... \
 (마지막 경우에도 리포트는 남긴다). 규칙 일부만 실패하면(예: 타임아웃) 0이고, 실패한 규칙은 리포트의 `error` 필드와 `errored_rules`에 기록된다.
 
 리포트(`artifacts/ontology_audit_*`)는 `.gitignore`에 들어 있다. 샘플에 문서 id 등이 들어갈 수 있으니 공유 전에 확인한다.
+
+## 운영 서버(컨테이너)에서 실행
+
+운영 컨테이너에는 `scripts/`와 `ontology/`가 마운트되어 있지 않다(`apps/api/app`만 마운트).
+`app.ontology` 패키지는 마운트된 `apps/api/app` 안에 있으므로 코드 배포(`git pull`) 후 컨테이너에서
+바로 import된다. 스크립트와 스키마 두 파일만 복사해서 실행한다. api 이미지에는 PyYAML과
+neo4j 드라이버가 이미 들어 있어 이미지 재빌드는 필요 없다.
+
+```bash
+cd ~/citec-kb
+C=$(docker compose ps -q api)
+docker cp scripts/verify/ontology_audit.py $C:/tmp/ontology_audit.py
+docker cp ontology/schema.yaml             $C:/tmp/ontology_schema.yaml
+
+docker compose exec -T -e PYTHONPATH=/app api \
+  python /tmp/ontology_audit.py --schema /tmp/ontology_schema.yaml \
+  --out /tmp/ontology_audit.json --sample-limit 10 --timeout 120
+
+mkdir -p ~/ontology_baseline_$(date +%Y%m%d)
+docker cp $C:/tmp/ontology_audit.json ~/ontology_baseline_$(date +%Y%m%d)/
+docker cp $C:/tmp/ontology_audit.md   ~/ontology_baseline_$(date +%Y%m%d)/
+docker compose exec -T api rm -f /tmp/ontology_audit.py /tmp/ontology_schema.yaml /tmp/ontology_audit.json /tmp/ontology_audit.md
+```
+
+- `PYTHONPATH=/app`이 필요하다. 없으면 `app.ontology`를 못 찾는다는 오류와 함께 이 안내가 출력된다.
+- `--schema`가 필요하다. 저장소 구조 밖이라 기본 경로를 찾지 못하면 오류로 종료한다.
+  (`<root>/scripts/verify/`와 `<root>/ontology/schema.yaml`을 같은 구조로 복사하면 `--schema`는 생략 가능.)
+- 컨테이너에는 `NEO4J_URI`/`NEO4J_PASSWORD`가 이미 있고 사용자명은 기본값 `neo4j`다. 다르면 `-e NEO4J_USERNAME=...`.
+- 리포트는 컨테이너 밖(홈 디렉터리)에 둔다. 샘플에 문서 id가 들어가므로 공유 전에 확인한다.
+- 개발 서버에서 이 절차로 실행해 호스트에서 직접 돌린 결과와 규칙별 건수가 같음을 확인했다.
 
 ## 규칙
 

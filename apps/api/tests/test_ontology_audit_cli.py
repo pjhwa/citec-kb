@@ -431,3 +431,116 @@ def test_korean_samples_are_written_unescaped(tmp_path):
     assert cli.main(["--out", str(out)], driver=_FakeDriver(responder)) == 0
     raw = out.read_text(encoding="utf-8")
     assert "한글-노드" in raw and "\\u" not in raw
+
+
+# ---- 저장소 구조 밖에서 실행 (컨테이너에 스크립트만 복사하는 운영 절차) ---------------------
+# 회귀: 스크립트가 <repo>/scripts/verify/ 안에 있다고 가정하고 parents[2]를 계산해서,
+# /tmp/ontology_audit.py 처럼 얕은 경로에 두면 IndexError로 죽었다.
+
+import os  # noqa: E402
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+
+_API_DIR = Path(__file__).resolve().parents[1]
+_REPO_ROOT = Path(__file__).resolve().parents[3]
+
+
+def _load_copy(path: Path):
+    spec = importlib.util.spec_from_file_location("ontology_audit_copy", path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_find_repo_root_returns_none_when_path_is_too_shallow():
+    cli = _load_cli()
+    # 상위 디렉터리가 루트 하나뿐인 경로 — 예전에는 parents[2]에서 IndexError
+    assert cli._find_repo_root(Path("/ontology_audit.py")) is None
+
+
+def test_find_repo_root_finds_the_nearest_ancestor_with_schema(tmp_path):
+    cli = _load_cli()
+    (tmp_path / "ontology").mkdir()
+    (tmp_path / "ontology" / "schema.yaml").write_text("version: 1\n", encoding="utf-8")
+    script = tmp_path / "scripts" / "verify" / "ontology_audit.py"
+    script.parent.mkdir(parents=True)
+    script.write_text("", encoding="utf-8")
+    assert cli._find_repo_root(script) == tmp_path
+    # 구조가 달라도(더 깊거나 얕아도) 조상 중 ontology/schema.yaml이 있는 곳을 찾는다
+    shallow = tmp_path / "x.py"
+    shallow.write_text("", encoding="utf-8")
+    assert cli._find_repo_root(shallow) == tmp_path
+
+
+def test_real_script_resolves_the_repo_root():
+    cli = _load_cli()
+    assert cli._REPO == _REPO_ROOT
+
+
+def test_standalone_copy_requires_explicit_schema(tmp_path, capsys):
+    solo = tmp_path / "solo" / "ontology_audit.py"
+    solo.parent.mkdir()
+    shutil.copy(_SCRIPT, solo)
+    cli = _load_copy(solo)
+    assert cli._REPO is None
+
+    driver = _FakeDriver(_responder)
+    code = cli.main(["--out", str(tmp_path / "o.json")], driver=driver)
+
+    assert code == 1
+    assert "--schema" in capsys.readouterr().err
+    assert not (tmp_path / "o.json").exists()
+
+
+def test_standalone_copy_works_with_explicit_schema(tmp_path):
+    solo = tmp_path / "solo" / "ontology_audit.py"
+    solo.parent.mkdir()
+    shutil.copy(_SCRIPT, solo)
+    cli = _load_copy(solo)
+
+    out = tmp_path / "o.json"
+    code = cli.main(["--schema", str(_REPO_ROOT / "ontology" / "schema.yaml"), "--out", str(out)],
+                    driver=_FakeDriver(_responder))
+
+    assert code == 0
+    assert json.loads(out.read_text(encoding="utf-8"))["schema_version"] == 1
+
+
+def test_mirrored_layout_copy_uses_its_own_default_schema(tmp_path):
+    # 운영 절차: <tmp>/oa/scripts/verify/ontology_audit.py + <tmp>/oa/ontology/schema.yaml
+    root = tmp_path / "oa"
+    script = root / "scripts" / "verify" / "ontology_audit.py"
+    script.parent.mkdir(parents=True)
+    (root / "ontology").mkdir()
+    shutil.copy(_SCRIPT, script)
+    shutil.copy(_REPO_ROOT / "ontology" / "schema.yaml", root / "ontology" / "schema.yaml")
+    cli = _load_copy(script)
+    assert cli._REPO == root
+
+    out = tmp_path / "o.json"
+    assert cli.main(["--out", str(out)], driver=_FakeDriver(_responder)) == 0
+    assert out.exists()
+
+
+def test_standalone_copy_without_app_on_path_prints_a_hint(tmp_path):
+    solo = tmp_path / "solo" / "ontology_audit.py"
+    solo.parent.mkdir()
+    shutil.copy(_SCRIPT, solo)
+    # -I: PYTHONPATH와 cwd를 무시 → app 패키지를 못 찾는 상황을 재현
+    proc = subprocess.run([sys.executable, "-I", str(solo)], capture_output=True, text=True,
+                          cwd=tmp_path, timeout=60)
+    assert proc.returncode == 1
+    assert "PYTHONPATH" in proc.stderr
+    assert "Traceback" not in proc.stderr
+
+
+def test_standalone_copy_runs_with_pythonpath(tmp_path):
+    solo = tmp_path / "solo" / "ontology_audit.py"
+    solo.parent.mkdir()
+    shutil.copy(_SCRIPT, solo)
+    env = {**os.environ, "PYTHONPATH": str(_API_DIR)}
+    proc = subprocess.run([sys.executable, str(solo), "--help"], capture_output=True, text=True,
+                          cwd=tmp_path, env=env, timeout=60)
+    assert proc.returncode == 0, proc.stderr
+    assert "--schema" in proc.stdout
