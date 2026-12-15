@@ -25,14 +25,38 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-_REPO = Path(__file__).resolve().parents[2]
-_API = str(_REPO / "apps" / "api")
-if _API not in sys.path:
+
+
+def _find_repo_root(script: Path) -> Path | None:
+    """스크립트 위치에서 가까운 조상 중 `ontology/schema.yaml`이 있는 디렉터리를 저장소 루트로 본다.
+
+    이 스크립트는 `<repo>/scripts/verify/`에 있지만, 운영 컨테이너에는 저장소가 마운트되어
+    있지 않아 스크립트만 복사해 실행한다. 고정 깊이(parents[2])를 가정하면 얕은 경로에서
+    IndexError가 나거나, 깊은 경로에서는 엉뚱한 디렉터리를 루트로 잘못 계산한다.
+    찾지 못하면 None — 호출자가 --schema를 요구한다.
+    """
+    for parent in script.resolve().parents:
+        if (parent / "ontology" / "schema.yaml").is_file():
+            return parent
+    return None
+
+
+_REPO = _find_repo_root(Path(__file__))
+_API = str(_REPO / "apps" / "api") if _REPO is not None else None
+if _API is not None and Path(_API).is_dir() and _API not in sys.path:
     sys.path.insert(0, _API)
 
-from app.ontology.loader import SchemaError, load_schema  # noqa: E402
-from app.ontology.report import build_report, render_markdown  # noqa: E402
-from app.ontology.validator import build_rules, read_generation, run_rules  # noqa: E402
+try:
+    from app.ontology.loader import SchemaError, load_schema  # noqa: E402
+    from app.ontology.report import build_report, render_markdown  # noqa: E402
+    from app.ontology.validator import build_rules, read_generation, run_rules  # noqa: E402
+except ImportError as _exc:  # pragma: no cover - 메시지 경로는 subprocess 테스트가 검증
+    print(
+        f"✗ app.ontology를 import할 수 없습니다({_exc.name}) — PYTHONPATH에 apps/api를 지정하세요 "
+        "(운영 컨테이너에서는 PYTHONPATH=/app)",
+        file=sys.stderr,
+    )
+    raise SystemExit(1) from _exc
 
 
 def _connect():
@@ -72,15 +96,23 @@ def _connect():
 
 def main(argv: list[str] | None = None, *, driver=None) -> int:
     p = argparse.ArgumentParser(description="온톨로지 일관성 감사(읽기 전용)")
-    p.add_argument("--schema", default=str(_REPO / "ontology" / "schema.yaml"))
+    p.add_argument("--schema", default=None,
+                   help="스키마 YAML 경로 (기본: <저장소>/ontology/schema.yaml — 저장소 구조 밖에서 "
+                        "스크립트만 복사해 실행할 때는 필수)")
     p.add_argument("--out", default=None,
                    help="JSON 리포트 경로 (기본: artifacts/ontology_audit_<timestamp>.json)")
     p.add_argument("--sample-limit", type=int, default=20, help="규칙당 샘플 상한")
     p.add_argument("--timeout", type=float, default=60.0, help="쿼리당 서버측 타임아웃(초)")
     args = p.parse_args(argv)
 
+    schema_path = args.schema or (str(_REPO / "ontology" / "schema.yaml") if _REPO is not None else None)
+    if schema_path is None:
+        print("✗ 저장소 구조 밖에서 실행 중이라 기본 스키마(ontology/schema.yaml)를 찾지 못했습니다 — "
+              "--schema <path>로 지정하세요", file=sys.stderr)
+        return 1
+
     try:
-        schema = load_schema(args.schema)
+        schema = load_schema(schema_path)
     except (SchemaError, OSError) as exc:
         print(f"✗ 스키마를 읽을 수 없습니다: {exc}", file=sys.stderr)
         return 1
