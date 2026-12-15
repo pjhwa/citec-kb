@@ -74,6 +74,9 @@ class ProposalDraft:
     proposer_detail: dict[str, Any]
     confidence: Optional[float]
     evidence: dict[str, Any]
+    # When set, the fingerprint is computed from this instead of `evidence` (stable part only: used by the LLM
+    # proposer so confidence / reason / model changes cannot revive a rejected proposal).
+    fingerprint_evidence: Optional[dict[str, Any]] = None
 
 
 @runtime_checkable
@@ -88,6 +91,8 @@ class GenerationReport:
     skipped_rejected: int = 0
     per_domain: dict[str, int] = field(default_factory=dict)
     skipped_unknown_domain: int = 0
+    # LLM stage statistics (calls, batches_failed, discarded_items, truncated, unavailable, ...); None = no LLM stage.
+    llm: Optional[dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------- tokenization
@@ -207,8 +212,20 @@ def generate_proposals(
     counter = mention_counter or count_doc_mentions
 
     drafts: list[ProposalDraft] = []
+    llm_stats: Optional[dict[str, Any]] = None
     for p in proposers:
-        drafts.extend(p.propose(comps))
+        if not getattr(p, "uses_llm", False):
+            drafts.extend(p.propose(comps))
+            continue
+        if dry_run:  # a dry run never spends LLM calls; LLM proposals are not part of its counts
+            llm_stats = {"skipped_dry_run": True}
+            continue
+        # components that already have an open (proposed/confirmed) domain proposal are not asked again
+        have_open = frozenset(session.scalars(
+            select(OntologyProposal.subject).where(OntologyProposal.kind == "component_domain",
+                                                   OntologyProposal.status.in_(_OPEN_STATUSES))).all())
+        drafts.extend(p.propose(comps, exclude_subjects=have_open))
+        llm_stats = dict(getattr(p, "last_stats", None) or {})
 
     active_domains = set(session.scalars(select(OntologyDomain.key).where(OntologyDomain.active.is_(True))).all())
     open_keys = set(session.execute(
@@ -217,7 +234,7 @@ def generate_proposals(
     rejected = set(session.scalars(
         select(OntologyProposal.fingerprint).where(OntologyProposal.status == "rejected")).all())
 
-    report = GenerationReport()
+    report = GenerationReport(llm=llm_stats)
     mentions: dict[str, tuple[int, bool]] = {}
     for d in drafts:
         if d.domain_key not in active_domains:
@@ -227,7 +244,8 @@ def generate_proposals(
         if key in open_keys:
             report.skipped_duplicate += 1
             continue
-        fp = fingerprint(d.kind, d.subject, d.value, d.evidence)
+        fp = fingerprint(d.kind, d.subject, d.value,
+                         d.fingerprint_evidence if d.fingerprint_evidence is not None else d.evidence)
         if fp in rejected:
             report.skipped_rejected += 1
             continue

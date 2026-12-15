@@ -22,7 +22,14 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="python -m app.ontology_review.cli", description=__doc__.splitlines()[0])
     sub = p.add_subparsers(dest="cmd", required=True)
     g = sub.add_parser("generate", help="run the proposers and store new proposals")
-    g.add_argument("--dry-run", action="store_true", help="count what would be created; write nothing")
+    g.add_argument("--dry-run", action="store_true",
+                   help="count what would be created; write nothing (never calls the LLM)")
+    lg = g.add_mutually_exclusive_group()
+    lg.add_argument("--no-llm", dest="llm", action="store_const", const=False, default=None,
+                    help="rules only, even when ONTOLOGY_LLM_ENABLED is on")
+    lg.add_argument("--llm", dest="llm", action="store_const", const=True,
+                    help="use the LLM proposer (the default when ONTOLOGY_LLM_ENABLED is on; cannot enable a "
+                         "disabled flag)")
     ex = sub.add_parser("experts", help="manage the per-domain expert roster")
     es = ex.add_subparsers(dest="experts_cmd", required=True)
     a = es.add_parser("add", help="register (or reactivate) an expert")
@@ -44,23 +51,27 @@ def _default_actor() -> str:
         return "cli"
 
 
-def _cmd_generate(dry_run: bool) -> None:
+def _cmd_generate(dry_run: bool, llm: Optional[bool] = None) -> None:
     from app.settings import get_settings
 
-    proposers = build_proposers(get_settings())
+    proposers = build_proposers(get_settings(), use_llm=llm)
     with session_scope() as s:
         rep = generate_proposals(s, proposers, dry_run=dry_run)
     d = asdict(rep)
     per = " ".join(f"{k}={v}" for k, v in sorted(d.pop("per_domain").items())) or "-"
+    llm_stats = d.pop("llm")
     head = "[dry-run] " if dry_run else ""
-    print(head + " ".join(f"{k}={v}" for k, v in d.items()) + f"  per_domain: {per}")
+    line = head + " ".join(f"{k}={v}" for k, v in d.items()) + f"  per_domain: {per}"
+    if llm_stats is not None:  # only when the LLM stage was configured
+        line += "  llm: " + " ".join(f"{k}={v}" for k, v in sorted(llm_stats.items()))
+    print(line)
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "generate":
-            _cmd_generate(args.dry_run)
+            _cmd_generate(args.dry_run, args.llm)
         elif args.experts_cmd == "add":
             e = svc.add_expert(args.domain, args.name, args.by or _default_actor())
             print(f"added\t{e['domain_key']}\t{e['principal_name']}")
