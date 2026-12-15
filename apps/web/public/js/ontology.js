@@ -40,7 +40,6 @@
     return e;
   }
   const chip = (text, cls, title) => h("span", { cls: "chip" + (cls ? " " + cls : ""), text, title });
-  const norm = (s) => String(s == null ? "" : s).normalize("NFC").split(/\s+/).filter(Boolean).join(" ").toLowerCase();
   const fmtTs = (iso) => { if (!iso) return "—"; try { return new Date(iso).toLocaleString("ko-KR"); } catch (e) { return String(iso); } };
   function lsGet(k) { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } }
   function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage may be blocked */ } }
@@ -80,7 +79,7 @@
     const d = res.detail;
     switch (res.status) {
       case 400: return "입력 오류: " + d;
-      case 401: return "로그인이 필요합니다. 상단 Login 에서 토큰을 입력하세요.";
+      case 401: return "로그인이 필요합니다.";
       case 403:
         if (/nonce/i.test(d)) return "확정 토큰(nonce)이 만료되었거나 이미 사용되었습니다(유효 60초). 다시 시도하세요.";
         if (d.includes("담당자 미등록")) return "이 분야에는 등록된 담당자가 없어 판정할 수 없습니다. 관리자에게 담당자 등록을 요청하세요.";
@@ -94,6 +93,12 @@
         return "처리할 수 없는 값입니다: " + d;
       default: return "오류 (HTTP " + res.status + "): " + d;
     }
+  }
+
+  // 401 이면 로그인 페이지 링크(실제 앵커, DOM API 로 생성)를 덧붙인다.
+  function loginLink() { return h("a", { href: "/login.html", text: "로그인 페이지로 이동" }); }
+  function errBox(res, cls) {
+    return h("div", { cls: cls || "errbox", role: "alert" }, explain(res), res.status === 401 ? [" ", loginLink()] : null);
   }
 
   function showDisabled() {
@@ -121,26 +126,28 @@
       " — 이 분야의 제안은 판정할 수 없습니다(관리자: Admin › 지식 관리 › 온톨로지 확정에서 담당자를 등록).");
   }
 
+  // 내 담당 분야: GET /experts/mine (공개 역할 제한 없음). 인증 켜짐이면 서버가 토큰의 name 을 쓰고,
+  // 꺼짐이면 저장된 자기 신고 이름을 보낸다. 어떤 실패도 조용히 넘어가 기본 탭만 달라진다.
   async function loadMine() {
-    const names = new Set();
-    if (S.authOn) {
-      try {
-        const m = await CitecAuth.me();
-        const p = (m.data && m.data.principal) || {};
-        if (p.name && p.auth_via !== "anonymous") names.add(norm(p.name));
-      } catch (e) { /* ignore */ }
-    } else if (whoName()) names.add(norm(whoName()));
-    if (!names.size) return;
-    const r = await call("/experts"); // 관리자 전용: 권한이 없으면 조용히 건너뛴다
-    if (!r.ok || !Array.isArray(r.body)) return;
-    for (const e of r.body) if (e.active && names.has(norm(e.principal_name))) S.mine.add(e.domain_key);
+    S.mine = new Set();
+    let q = "";
+    if (!S.authOn) {
+      const n = whoName();
+      if (!n) return;
+      q = "?name=" + encodeURIComponent(n);
+    }
+    try {
+      const r = await call("/experts/mine" + q);
+      if (!r.ok || !Array.isArray(r.body)) return;
+      for (const e of r.body) if (e && e.domain_key) S.mine.add(e.domain_key);
+    } catch (e) { if (e instanceof Disabled) throw e; }
   }
 
   // ---------------------------------------------------------------- tabs
   function buildTabs() {
     const bar = $("domTabs");
     bar.replaceChildren(...S.domains.map((d) => {
-      const b = h("button", { type: "button", role: "tab", "data-key": d.key, "aria-selected": "false", tabindex: "-1",
+      const b = h("button", { type: "button", role: "tab", "aria-controls": "list", "data-key": d.key, "aria-selected": "false", tabindex: "-1",
         onclick: () => selectDomain(d.key) });
       b.append(h("span", { cls: "tl", text: d.label || d.key }), h("span", { cls: "cnt", text: "0" }),
         h("span", { cls: "nox hidden", text: "⚠", title: "담당자 미등록" }), h("span", { cls: "mine hidden", text: "★", title: "내 담당 분야" }));
@@ -246,7 +253,7 @@
         limit: String(PAGE), offset: String(append ? S.items.length : 0) });
       const res = await call("/proposals?" + q.toString());
       if (seq !== S.seq) return;
-      if (!res.ok) { $("list").replaceChildren(h("div", { cls: "errbox", role: "alert", text: explain(res) })); return; }
+      if (!res.ok) { $("list").replaceChildren(errBox(res)); return; }
       let supers = S.supers;
       if (S.view === "confirmed" && !append) {
         const sq = new URLSearchParams({ domain: S.domain, status: "superseded", sort: "recent", limit: "500" });
@@ -360,7 +367,7 @@
         it.status === "proposed" ? Promise.resolve(null) : call("/proposals/" + encodeURIComponent(it.id)),
       ]);
       parts.push(h("div", { cls: "meta", text: "이 컴포넌트가 언급된 문서" }));
-      if (!ctx.ok) parts.push(h("div", { cls: "errbox", text: explain(ctx) }));
+      if (!ctx.ok) parts.push(errBox(ctx));
       else if (!ctx.body.length) parts.push(h("p", { cls: "meta", text: "언급된 문서를 찾지 못했습니다(활성 문서 기준)." }));
       else {
         for (const d of ctx.body) {
@@ -371,7 +378,7 @@
       }
       if (det) {
         parts.push(h("div", { cls: "meta", text: "판정 이력" }));
-        if (!det.ok) parts.push(h("div", { cls: "errbox", text: explain(det) }));
+        if (!det.ok) parts.push(errBox(det));
         else {
           const vs = det.body.verdicts || [];
           const ul = h("ul", { cls: "hist" });
@@ -488,7 +495,7 @@
 
   function fail(res, it, ferr) {
     const msg = explain(res);
-    ferr.textContent = msg;
+    ferr.replaceChildren(msg, ...(res.status === 401 ? [" ", loginLink()] : []));
     if (res.status === 403 && /담당자/.test(res.detail)) $("who").focus();
     if (res.status === 400 && /decided_by/.test(res.detail)) $("who").focus();
     if (res.status === 409 || res.status === 404) { toast(msg, true); reloadAll(); }
@@ -512,7 +519,11 @@
   // ---------------------------------------------------------------- init
   async function init() {
     $("who").value = lsGet(NAME_KEY);
-    $("who").addEventListener("change", () => { const n = whoName(); if (n) lsSet(NAME_KEY, n); });
+    $("who").addEventListener("change", () => {
+      const n = whoName();
+      if (n) lsSet(NAME_KEY, n);
+      if (S.domains.length) loadMine().then(updateTabs).catch(() => {});
+    });
     $("vProposed").onclick = () => setView("proposed");
     $("vConfirmed").onclick = () => setView("confirmed");
     $("btnReload").onclick = () => reloadAll();
@@ -526,7 +537,7 @@
       } catch (e) { S.authOn = false; }
       $("whoWrap").classList.toggle("hidden", S.authOn);
       const [d, m] = await Promise.all([call("/domains"), call("/metrics")]);
-      if (!d.ok || !m.ok) { $("list").replaceChildren(h("div", { cls: "errbox", role: "alert", text: explain(d.ok ? m : d) })); return; }
+      if (!d.ok || !m.ok) { $("list").replaceChildren(errBox(d.ok ? m : d)); return; }
       S.domains = d.body.filter((x) => x.active);
       S.metrics = m.body;
       await loadMine().catch((e) => { if (e instanceof Disabled) throw e; });

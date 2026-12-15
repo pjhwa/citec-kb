@@ -232,7 +232,7 @@ def get_proposal(proposal_id: str) -> dict[str, Any]:
 def _snippet(text: str, names: list[str]) -> str:
     """Plain-text window (<= _SNIPPET_MAX chars) around the first literal occurrence of any name; falls back to the
     chunk start when the tsquery matched without a literal substring (e.g. punctuation differences)."""
-    flat = "".join(ch for ch in " ".join((text or "").split()) if unicodedata.category(ch) != "Cc")
+    flat = "".join(ch for ch in " ".join((text or "").split()) if unicodedata.category(ch) not in ("Cc", "Cf"))
     low = flat.casefold()
     hits = [i for i in (low.find(n.casefold()) for n in names) if i >= 0]
     if len(low) != len(flat):  # casefold changed the length (e.g. ß): offsets are unreliable, use the start
@@ -240,6 +240,19 @@ def _snippet(text: str, names: list[str]) -> str:
     start = max(0, min(hits) - 100) if hits else 0
     out = flat[start:start + _SNIPPET_MAX]
     return out.strip()
+
+
+@_guard
+def list_domains_of_expert(name: str) -> list[dict[str, str]]:
+    """The caller's own ACTIVE roster rows (matched with normalize_name), never anybody else's."""
+    clean = _clean(name, "name", _MAX_PRINCIPAL)
+    if not clean:
+        raise OntologyError(400, "name is required")
+    with session_scope() as s:
+        rows = s.scalars(select(OntologyExpert).where(
+            OntologyExpert.principal_key == normalize_name(clean), OntologyExpert.active.is_(True))
+            .order_by(OntologyExpert.domain_key)).all()
+        return [{"domain_key": e.domain_key, "principal_name": e.principal_name} for e in rows]
 
 
 @_guard

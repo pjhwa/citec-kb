@@ -207,3 +207,47 @@ def test_closed_proposals_still_have_context(mk):
     with session_scope() as s:
         s.execute(text("UPDATE ontology_proposals SET status='rejected' WHERE id=:i"), {"i": pid})
     assert [i["document_id"] for i in mk().get(f"{P}/proposals/{pid}/context").json()] == [d1]
+
+
+# ------------------------------------------------------------------ surviving-mutant killers
+
+def _set_chunk_id(document_id, new_id):
+    with session_scope() as s:
+        s.execute(text("UPDATE chunks SET id = :n WHERE document_id = :d"), {"n": new_id, "d": document_id})
+
+
+def test_documents_are_ordered_by_their_first_matching_chunk_id(mk):
+    d_late, _ = doc("Ctxora in the late document", title="late")
+    d_early, _ = doc("Ctxora in the early document", title="early")
+    d_mid, _ = doc("Ctxora in the middle document", title="mid")
+    _set_chunk_id(d_late, "ffff0000000000000000000000000003")
+    _set_chunk_id(d_early, "00000000000000000000000000000001")
+    _set_chunk_id(d_mid, "88880000000000000000000000000002")
+    pid = proposal("Ctxora")
+    c = mk()
+    assert [i["document_id"] for i in c.get(f"{P}/proposals/{pid}/context", params={"limit": 5}).json()] == [
+        d_early, d_mid, d_late]
+    assert [i["title"] for i in c.get(f"{P}/proposals/{pid}/context", params={"limit": 2}).json()] == ["early", "mid"]
+
+
+def test_only_the_canonical_name_and_first_seven_variants_are_matched_by_design(mk):
+    # Intentional: same bound as proposers.count_doc_mentions (_MENTION_NAME_LIMIT = 8 names: canonical + 7 variants),
+    # so the card's "문서 언급 n" and the context documents come from the same name set and tsquery size stays bounded.
+    variants = [f"ctxvar{i}" for i in range(1, 10)]  # 9 variants
+    d7, _ = doc("mentions the seventh variant ctxvar7")
+    d8, _ = doc("mentions the eighth variant ctxvar8")
+    d9, _ = doc("mentions the ninth variant ctxvar9")
+    pid = proposal("Ctxora", variants=variants)
+    got = [i["document_id"] for i in mk().get(f"{P}/proposals/{pid}/context", params={"limit": 5}).json()]
+    assert got == [d7]  # only the 7th variant is inside the cap
+    assert d8 not in got and d9 not in got
+
+
+def test_snippet_strips_control_and_zero_width_characters_exactly(mk):
+    d1, _ = doc("Ctxora marker")
+    with session_scope() as s:  # tsv stays as ingested; only the stored text carries the odd characters
+        s.execute(text("UPDATE chunks SET text = :t WHERE document_id = :d"),
+                  {"t": "bell\x07 here.\tCtxora zero​width⁠ end\x1b[0m", "d": d1})
+    pid = proposal("Ctxora")
+    items = mk().get(f"{P}/proposals/{pid}/context").json()
+    assert [i["snippet"] for i in items] == ["bell here. Ctxora zerowidth end[0m"]
