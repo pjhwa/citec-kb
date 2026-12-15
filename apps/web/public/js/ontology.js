@@ -635,11 +635,23 @@
   }
 
   const domLabel = (key) => (S.domains.find((d) => d.key === key) || {}).label || key;
-  function domainSelect(id, current, disableCurrent) {
+  // 담당자가 없는 분야(GET /metrics 의 domains_without_experts)는 "(담당자 없음)" 으로 표시한다.
+  // disableNoExpert: 바로잡기에서는 그런 분야를 고를 수 없게 한다(서버도 409 로 막는다).
+  function domainSelect(id, current, disableCurrent, disableNoExpert) {
     return h("select", { id, "aria-required": "true" },
       h("option", { value: "", text: "선택…" }),
-      ...S.domains.map((d) => h("option", { value: d.key, text: (d.label || d.key) + (disableCurrent && d.key === current ? " (현재)" : ""),
-        disabled: disableCurrent && d.key === current, selected: !disableCurrent && d.key === current })));
+      ...S.domains.map((d) => h("option", { value: d.key,
+        text: (d.label || d.key) + (disableCurrent && d.key === current ? " (현재)" : "") + (noExpert(d.key) ? " (담당자 없음)" : ""),
+        disabled: (disableCurrent && d.key === current) || (disableNoExpert && noExpert(d.key)), selected: !disableCurrent && d.key === current })));
+  }
+  const NOEXP_WARN = "이 분야에는 담당자가 없어 확정할 수 없습니다. 제안은 등록되지만 담당자가 등록되어야 확정됩니다.";
+  // 선택한 분야에 담당자가 없으면 select 아래에 경고를 띄운다(새 제안 폼: 선택은 허용).
+  function warnFor(select) {
+    const w = h("div", { cls: "warnbox hidden", role: "status", text: NOEXP_WARN });
+    const upd = () => w.classList.toggle("hidden", !(select.value && noExpert(select.value)));
+    select.addEventListener("change", upd);
+    w.refresh = upd;
+    return w;
   }
 
   function explainNew(res) {
@@ -654,6 +666,7 @@
   }
   function explainCorrect(res) {
     const d = res.detail;
+    if (res.status === 409 && /활성 담당자가 없습니다/.test(d)) return "그 분야에는 활성 담당자가 없어 바로잡을 수 없습니다(기존 제안은 그대로입니다). 관리자가 담당자를 등록한 뒤 다시 시도하세요. — " + d;
     if (res.status === 409 && /already exists/.test(d)) return "같은 (종류·컴포넌트·값)의 열린 제안이 이미 있어 교체 제안을 만들 수 없습니다. 기존 제안은 그대로입니다. — " + d;
     if (res.status === 422 && /equals the current value/.test(d)) return "현재 값과 같은 값으로는 바로잡을 수 없습니다. 다른 값을 고르세요. — " + d;
     return explain(res);
@@ -670,14 +683,15 @@
       h("option", { value: "component_domain", text: "분야 소속 (이 컴포넌트는 ○○ 분야다)" }),
       h("option", { value: "component_broader", text: "상위 컴포넌트 (이 컴포넌트는 ○○ 아래에 속한다)" }));
     const subj = picker("npSubj", "컴포넌트");
-    const dom = domainSelect("npDom", S.domain, false);
+    const dom = domainSelect("npDom", S.domain, false, false);
     const par = picker("npPar", "상위 컴포넌트");
-    const qdom = domainSelect("npQDom", S.domain, false);
+    const qdom = domainSelect("npQDom", S.domain, false, false);
+    const domWarn = warnFor(dom), qdomWarn = warnFor(qdom);
     const rat = h("textarea", { id: "npRat", rows: "2", maxlength: "4000", "aria-required": "true" });
-    const domBox = h("div", {}, h("label", { for: "npDom", text: "분야 (이 분야 담당 전문가가 확정합니다)" }), dom);
+    const domBox = h("div", {}, h("label", { for: "npDom", text: "분야 (이 분야 담당 전문가가 확정합니다)" }), dom, domWarn);
     const parBox = h("div", { cls: "hidden" },
       h("label", { for: "npPar", text: "상위 컴포넌트 (검색해서 목록에서 선택)" }), par.el,
-      h("label", { for: "npQDom", text: "검수 분야 (이 분야 담당 전문가가 확정합니다)" }), qdom);
+      h("label", { for: "npQDom", text: "검수 분야 (이 분야 담당 전문가가 확정합니다)" }), qdom, qdomWarn);
     kind.onchange = () => {
       const broader = kind.value === "component_broader";
       domBox.classList.toggle("hidden", broader);
@@ -722,9 +736,11 @@
         const r = await call("/proposals", { method: "POST", body });
         if (!r.ok) { showErr(ferr, explainNew(r), r); return; }
         const p = r.body || {};
+        const target = p.domain_key || body.domain_key;
         toast("제안을 등록했습니다: " + subject + (body.kind === "component_domain" ? " → 분야 " : " ⊂ 상위 ") + body.value +
-          ". '" + domLabel(p.domain_key || body.domain_key) + "' 분야 담당 전문가의 대기열로 갔습니다.");
-        subj.reset(); par.reset(); rat.value = ""; dom.value = ""; ferr.textContent = "";
+          (noExpert(target) ? ". '" + domLabel(target) + "' 분야는 담당자 미등록 — 담당자를 등록해야 확정할 수 있습니다."
+            : ". '" + domLabel(target) + "' 분야 담당 전문가의 대기열로 갔습니다."), noExpert(target));
+        subj.reset(); par.reset(); rat.value = ""; dom.value = ""; qdom.value = ""; NP.warns.forEach((w) => w.refresh()); ferr.textContent = "";
         setNewOpen(false);
         S.cand = {};
         refreshMetrics().catch(() => {});
@@ -738,7 +754,7 @@
       if (e.key === "Escape") { e.preventDefault(); close(); return; }
       if (e.key === "Enter" && !e.shiftKey && !e.isComposing && e.keyCode !== 229 && e.target === rat) { e.preventDefault(); submit(); }
     });
-    NP.built = true; NP.subj = subj; NP.dom = dom; NP.qdom = qdom;
+    NP.built = true; NP.subj = subj; NP.dom = dom; NP.qdom = qdom; NP.warns = [domWarn, qdomWarn];
   }
 
   function setNewOpen(on) {
@@ -748,6 +764,7 @@
     $("btnNew").setAttribute("aria-expanded", String(on));
     if (on) {
       if (!NP.dom.value && S.domain) { NP.dom.value = S.domain; NP.qdom.value = S.domain; }
+      NP.warns.forEach((w) => w.refresh());
       NP.subj.input.focus();
     }
   }
@@ -765,11 +782,11 @@
         (isDomain ? "분야 " : "상위 ") + cur + ". 교체 제안은 올바른 값의 분야 담당 전문가가 확정합니다(자동 확정 없음)." })];
     let valSel = null, pk = null, domSel = null;
     if (isDomain) {
-      valSel = domainSelect("cval" + n, cur, true);
+      valSel = domainSelect("cval" + n, cur, true, true);
       parts.push(h("label", { for: "cval" + n, text: "올바른 분야" }), valSel);
     } else {
       pk = picker("cpk" + n, "새 상위 컴포넌트");
-      domSel = domainSelect("cdom" + n, it.domain_key, false);
+      domSel = domainSelect("cdom" + n, it.domain_key, false, true);
       parts.push(h("label", { for: "cpk" + n, text: "올바른 상위 컴포넌트 (검색해서 목록에서 선택)" }), pk.el,
         h("label", { for: "cdom" + n, text: "교체 제안을 검수할 분야 (다른 분야로 옮기면 그 분야 담당 전문가가 확정합니다)" }), domSel);
     }
@@ -838,7 +855,7 @@
     if (res.status === 403 && /담당자/.test(res.detail)) $("who").focus();
     if (res.status === 400 && /decided_by/.test(res.detail)) $("who").focus();
     // 이미 닫힌 제안(409/404)이면 목록이 낡은 것이다. 중복 409 와 입력 오류에서는 폼을 그대로 둔다.
-    if ((res.status === 409 && !/already exists/.test(res.detail)) || res.status === 404) { toast(msg, true); reloadAll(); }
+    if ((res.status === 409 && !/already exists|활성 담당자가 없습니다/.test(res.detail)) || res.status === 404) { toast(msg, true); reloadAll(); }
   }
 
   // ---------------------------------------------------------------- filters

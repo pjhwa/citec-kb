@@ -202,7 +202,7 @@ confirmed ──(같은 subject에 새 상위 확정)──▶ superseded      (
 **구현 세부 (PR 5).** 스펙이 열어 둔 부분에서 내린 결정:
 - **지문(fingerprint) 규칙:** `correct`의 교체 제안은 이전에 반려된 같은 (kind, subject, value) 지문이 있어도 **허용**한다. 사람이 명시적으로 요청한 값이고, 지문에는 `evidence.corrects`가 들어가 생성기의 지문과 같아질 수도 없다. 열린 제안(proposed·confirmed) 중복만 막는다(409).
 - **응답 형태:** `{old: <제안>, replacement: <제안>, verdict: <기존 제안에 기록된 반려/철회 판정>}`.
-- **오류 코드:** 입력·사전/분야 검증 400, nonce 403, 없는 제안 404, 기존 제안 종료 또는 교체 제안 중복 409(**nonce 소모를 포함해 전부 롤백**), 교체 값이 기존 유효 값(`current_value` 우선)과 같으면 422. `component_domain`의 `new_value != new_domain_key`는 `POST /proposals`와 같이 400.
+- **오류 코드:** 입력·사전/분야 검증 400, nonce 403, 없는 제안 404, 기존 제안 종료·교체 제안 중복·**`new_domain_key`에 활성 담당자 없음(리뷰 반영: 아무도 확정할 수 없는 교체 제안을 막는다)** 409(**nonce 소모를 포함해 전부 롤백**), 교체 값이 기존 유효 값(`current_value` 우선)과 같으면 422. `component_domain`의 `new_value != new_domain_key`는 `POST /proposals`와 같이 400.
 - **잠금:** 기존 제안 행을 `FOR UPDATE`로 잠근다(반려/철회 경로와 같다). 확정 어드바이저리 락은 잡지 않는다 — 아무것도 확정하지 않고(철회는 간선 제거, 교체는 `proposed`), 그래서 사이클·이중 상위를 만들 수 없다. 서로 다른 두 기존 제안이 같은 교체 제안으로 몰리면 유니크 인덱스가 한쪽을 409로 만든다.
 - **교체 제안의 subject는 다시 사전 검증하지 않는다**(기존 제안의 subject를 그대로 승계). 새 값(상위)과 새 분야만 검증한다. 새 사람 제안(`POST /proposals`)의 subject는 사전에 있어야 하고, NFD 입력은 사전의 NFC 철자로 저장된다.
 - **`GET /components`:** `limit`은 문자열로 받아 서비스가 1..50을 검증한다(422가 아니라 400). 정렬은 `lower(canonical) COLLATE "C"`(접두 일치 우선) — DB 로케일과 무관하게 결정적. `GET /proposals`의 `q`·`proposer_kind`도 서비스에서 검증(400).

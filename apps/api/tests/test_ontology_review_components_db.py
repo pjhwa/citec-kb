@@ -313,3 +313,13 @@ def test_human_proposal_auth_on_still_needs_author(mk):
     assert c.post(f"{P}/proposals", json=body).status_code == 401
     assert c.post(f"{P}/proposals", json=body, headers={"X-API-Key": "tok-viewer"}).status_code == 403
     assert c.post(f"{P}/proposals", json=body, headers={"X-API-Key": "tok-author"}).status_code == 200
+
+
+def test_components_order_is_binary_collation_exact(mk):
+    c = mk()
+    _lex("ZC_Ab", "ZC_a_b", "ZC_A-c", "ZC_aB1")
+    # byte order of lower(): zc_a-c < zc_a_b < zc_ab < zc_ab1 ('-' 0x2d < '_' 0x5f < 'b' 0x62); en_US would differ
+    want = ["ZC_A-c", "ZC_a_b", "ZC_Ab", "ZC_aB1"]
+    assert _names(c.get(f"{P}/components", params={"q": "zc_a"})) == want      # prefix branch (all start with it)
+    assert _names(c.get(f"{P}/components", params={"q": "c_a"})) == want       # substring branch (none starts with it)
+    assert _names(c.get(f"{P}/components", params={"q": "ZC_", "limit": 4})) == want

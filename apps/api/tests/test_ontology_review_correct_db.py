@@ -89,6 +89,7 @@ def world():
                       {"c": n})
     svc.add_expert("Database", "Kim", "root")
     svc.add_expert("Linux", "Lee", "root")
+    svc.add_expert("Network", "Park", "root")
 
 
 # ------------------------------------------------------------------ helpers
@@ -649,3 +650,59 @@ def test_auth_on_confirmed_proposal_is_revoked(mk, world):
     assert r.status_code == 200 and r.json()["old"]["status"] == "revoked"
     assert r.json()["verdict"]["verdict"] == "revoke"
     assert c.get(f"{P}/confirmed").json() == []
+
+
+# ------------------------------------------------------------------ review fixes: no-expert target domain, precedence
+
+def test_correct_into_domain_without_active_experts_is_409_and_rolls_back_everything(world):
+    old = human("component_domain", "ZR_A", "Database", "Database")
+    nn = _nonce(old)
+    e = err(correct, old, "Storage", "Storage", nonce=nn)  # Storage has no expert
+    assert e.status_code == 409 and "Storage" in e.detail and "활성 담당자가 없습니다" in e.detail
+    assert status(old) == "proposed" and count("ontology_proposals") == 1 and count("ontology_verdicts") == 0
+    assert count("ontology_nonces", "used_at IS NOT NULL") == 0
+    # a deactivated expert does not count
+    svc.add_expert("Storage", "Park", "root")
+    svc.remove_expert("Storage", "Park")
+    assert err(correct, old, "Storage", "Storage", nonce=nn).status_code == 409
+    assert status(old) == "proposed" and count("ontology_proposals") == 1
+    # after registering an active expert the SAME nonce works
+    svc.add_expert("Storage", "Park", "root")
+    assert correct(old, "Storage", "Storage", nonce=nn)["replacement"]["domain_key"] == "Storage"
+
+
+def test_correct_broader_into_domain_without_experts_is_409(world):
+    old = human("component_broader", "ZR_A", "ZR_B", "Database")
+    assert err(correct, old, "ZR_C", "Storage").status_code == 409
+    assert status(old) == "proposed" and count("ontology_proposals") == 1
+    assert correct(old, "ZR_C", "Database")["old"]["status"] == "rejected"  # same domain: the acting expert is there
+
+
+def test_http_no_expert_target_auth_off_and_on(mk, world):
+    c = mk()
+    old = human("component_domain", "ZR_A", "Database", "Database")
+    r = post_correct(c, old, new_value="Storage", new_domain_key="Storage")
+    assert r.status_code == 409 and "활성 담당자가 없습니다" in r.json()["detail"]
+    assert status(old) == "proposed" and count("ontology_nonces", "used_at IS NOT NULL") == 0
+    c = mk("apikey")
+    nn = c.get(f"{P}/proposals/{old}/nonce", headers=H("tok-kim")).json()["nonce"]
+    body = {"nonce": nn, "rationale": "r", "new_value": "Storage", "new_domain_key": "Storage"}
+    r = c.post(f"{P}/proposals/{old}/correct", json=body, headers=H("tok-kim"))
+    assert r.status_code == 409 and status(old) == "proposed" and count("ontology_proposals") == 1
+    svc.add_expert("Storage", "Park", "root")
+    assert c.post(f"{P}/proposals/{old}/correct", json=body, headers=H("tok-kim")).status_code == 200
+
+
+def test_human_proposal_into_domain_without_experts_is_still_allowed(world):
+    p = svc.create_human_proposal("component_domain", "ZR_A", "Storage", "Storage", "r", "tester")
+    assert p["status"] == "proposed" and p["domain_key"] == "Storage"
+    assert {d["key"]: d["experts"] for d in svc.metrics()["domains"]}["Storage"] == 0
+
+
+def test_same_value_as_current_wins_over_duplicate_409(world):
+    old = human("component_broader", "ZR_A", "ZR_B", "Database")
+    human("component_domain", "ZR_C", "Database", "Database")
+    modify(old, "ZR_C")  # current_value ZR_C, original value ZR_B
+    human("component_broader", "ZR_A", "ZR_C", "Database")  # another open (broader, ZR_A, ZR_C)
+    assert err(correct, old, "ZR_C", "Database").status_code == 422
+    assert status(old) == "confirmed"

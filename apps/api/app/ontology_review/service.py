@@ -633,6 +633,11 @@ def correct_proposal(
         nonce_row = _consume_nonce(s, proposal_id, nonce, decided_by)
 
         _active_domain(s, new_domain_key)
+        # A replacement nobody can confirm would strand the correction: refuse BEFORE any write (the whole
+        # transaction, nonce included, rolls back, so the user can retry once an expert is registered).
+        if not s.scalar(select(OntologyExpert.id).where(
+                OntologyExpert.domain_key == new_domain_key, OntologyExpert.active.is_(True)).limit(1)):
+            raise OntologyError(409, f"분야 {new_domain_key!r}에는 활성 담당자가 없습니다. 먼저 담당자를 등록한 뒤 바로잡으세요")
         if p.kind == "component_domain":
             if new_value != new_domain_key:
                 raise OntologyError(400, "for component_domain, new_value must equal new_domain_key")
