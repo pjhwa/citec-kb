@@ -65,6 +65,12 @@ class Settings(BaseSettings):
     ontology_review_enabled: bool = Field(default=False, alias="ONTOLOGY_REVIEW_ENABLED")
     # On = an admin who is not on a domain's roster may still give verdicts (recorded acted_as_admin).
     ontology_admin_override: bool = Field(default=False, alias="ONTOLOGY_ADMIN_OVERRIDE")
+    # LLM proposer (suggests domains for components the rules miss; proposals still need a human). Off by default.
+    ontology_llm_enabled: bool = Field(default=False, alias="ONTOLOGY_LLM_ENABLED")
+    ontology_llm_max_calls: int = Field(default=20, ge=0, alias="ONTOLOGY_LLM_MAX_CALLS")
+    ontology_llm_batch_size: int = Field(default=20, ge=1, le=50, alias="ONTOLOGY_LLM_BATCH_SIZE")
+    # Wall-clock budget of the LLM stage of one generate run: no new call starts after it (keep well under the proxy timeout).
+    ontology_llm_deadline_seconds: int = Field(default=300, ge=10, le=3600, alias="ONTOLOGY_LLM_DEADLINE_SECONDS")
 
     database_url: str = Field(
         default="postgresql+psycopg://citec:citec@localhost:5433/citec_knowledge",

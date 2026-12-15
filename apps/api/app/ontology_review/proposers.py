@@ -38,9 +38,11 @@ from functools import reduce
 from typing import Any, Callable, Optional, Protocol, Sequence, runtime_checkable
 
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
 
-from app.db.models import Chunk, LexiconTerm, OntologyDomain, OntologyProposal
+from app.db.models import Chunk, LexiconTerm, OntologyDomain, OntologyLlmAsk, OntologyProposal
 from app.frames.citec_taxonomy import domain_hints
 from app.ontology_review.service import OntologyError, fingerprint
 
@@ -74,6 +76,9 @@ class ProposalDraft:
     proposer_detail: dict[str, Any]
     confidence: Optional[float]
     evidence: dict[str, Any]
+    # When set, the fingerprint is computed from this instead of `evidence` (stable part only: used by the LLM
+    # proposer so confidence / reason / model changes cannot revive a rejected proposal).
+    fingerprint_evidence: Optional[dict[str, Any]] = None
 
 
 @runtime_checkable
@@ -88,6 +93,8 @@ class GenerationReport:
     skipped_rejected: int = 0
     per_domain: dict[str, int] = field(default_factory=dict)
     skipped_unknown_domain: int = 0
+    # LLM stage statistics (calls, batches_failed, discarded_items, truncated, unavailable, ...); None = no LLM stage.
+    llm: Optional[dict[str, Any]] = None
 
 
 # ---------------------------------------------------------------- tokenization
@@ -193,6 +200,7 @@ def load_components(session) -> list[Component]:
 def generate_proposals(
     session, proposers: Sequence[Proposer], *, components: Optional[Sequence[Component]] = None,
     dry_run: bool = False, mention_counter: Optional[Callable[[Any, Component], tuple[int, bool]]] = None,
+    retry_llm: bool = False,
 ) -> GenerationReport:
     """Run proposers and store new proposals in the caller's session (one transaction; the caller commits).
 
@@ -201,14 +209,46 @@ def generate_proposals(
     `dry_run` computes the same report without inserting. Serialised against concurrent generation by an
     advisory transaction lock; a lost race with a human proposal surfaces as OntologyError(409).
     """
-    session.execute(select(func.pg_advisory_xact_lock(func.hashtext(_GENERATE_LOCK_NAME))))
-    comps = list(components) if components is not None else load_components(session)
+    llm_active = not dry_run and any(getattr(p, "uses_llm", False) for p in proposers)
+    drafts: list[ProposalDraft] = []
+    llm_stats: Optional[dict[str, Any]] = None
+    llm_runs: list[Any] = []
+    if not llm_active:
+        session.execute(select(func.pg_advisory_xact_lock(func.hashtext(_GENERATE_LOCK_NAME))))
+        comps = list(components) if components is not None else load_components(session)
+        for p in proposers:
+            if not getattr(p, "uses_llm", False):
+                drafts.extend(p.propose(comps))
+            else:  # dry run: never spends LLM calls; LLM proposals are not part of its counts
+                llm_stats = {"skipped_dry_run": True}
+    else:
+        # Phase 1: short read in its own session (nothing is held on the caller's session or the advisory lock).
+        with Session(bind=session.get_bind()) as rs:
+            comps = list(components) if components is not None else load_components(rs)
+            have_open = frozenset(rs.scalars(
+                select(OntologyProposal.subject).where(OntologyProposal.kind == "component_domain",
+                                                       OntologyProposal.status.in_(_OPEN_STATUSES))).all())
+            asked_by_version: dict[str, frozenset[str]] = {}
+            if not retry_llm:
+                for p in proposers:
+                    v = getattr(p, "prompt_version", None)
+                    if getattr(p, "uses_llm", False) and v not in asked_by_version:
+                        asked_by_version[v] = frozenset(rs.scalars(
+                            select(OntologyLlmAsk.subject).where(OntologyLlmAsk.prompt_version == v)).all())
+        # Phase 2: proposers run with no DB connection held (the LLM calls can take minutes).
+        for p in proposers:
+            if not getattr(p, "uses_llm", False):
+                drafts.extend(p.propose(comps))
+                continue
+            drafts.extend(p.propose(comps, exclude_subjects=have_open,
+                                    asked_subjects=asked_by_version.get(getattr(p, "prompt_version", None),
+                                                                        frozenset())))
+            llm_stats = dict(getattr(p, "last_stats", None) or {})
+            llm_runs.append(p)
+        # Phase 3: the write transaction (advisory lock, duplicate/rejected checks, inserts) starts here.
+        session.execute(select(func.pg_advisory_xact_lock(func.hashtext(_GENERATE_LOCK_NAME))))
     by_name = {c.canonical: c for c in comps}
     counter = mention_counter or count_doc_mentions
-
-    drafts: list[ProposalDraft] = []
-    for p in proposers:
-        drafts.extend(p.propose(comps))
 
     active_domains = set(session.scalars(select(OntologyDomain.key).where(OntologyDomain.active.is_(True))).all())
     open_keys = set(session.execute(
@@ -217,7 +257,7 @@ def generate_proposals(
     rejected = set(session.scalars(
         select(OntologyProposal.fingerprint).where(OntologyProposal.status == "rejected")).all())
 
-    report = GenerationReport()
+    report = GenerationReport(llm=llm_stats)
     mentions: dict[str, tuple[int, bool]] = {}
     for d in drafts:
         if d.domain_key not in active_domains:
@@ -227,7 +267,8 @@ def generate_proposals(
         if key in open_keys:
             report.skipped_duplicate += 1
             continue
-        fp = fingerprint(d.kind, d.subject, d.value, d.evidence)
+        fp = fingerprint(d.kind, d.subject, d.value,
+                         d.fingerprint_evidence if d.fingerprint_evidence is not None else d.evidence)
         if fp in rejected:
             report.skipped_rejected += 1
             continue
@@ -244,6 +285,14 @@ def generate_proposals(
             kind=d.kind, subject=d.subject, value=d.value, domain_key=d.domain_key, proposer_kind=d.proposer_kind,
             proposer_detail=dict(d.proposer_detail), confidence=d.confidence, evidence=evidence, fingerprint=fp))
     if not dry_run:
+        for p in llm_runs:
+            rows = [{"subject": subj, "prompt_version": p.prompt_version, "model": p.model_id, "outcome": out}
+                    for subj, out in sorted((getattr(p, "last_asks", None) or {}).items())]
+            if rows:
+                ins = pg_insert(OntologyLlmAsk).values(rows)
+                session.execute(ins.on_conflict_do_update(
+                    index_elements=["subject", "prompt_version"],
+                    set_={"model": ins.excluded.model, "outcome": ins.excluded.outcome, "asked_at": func.now()}))
         try:
             session.flush()
         except IntegrityError as e:
