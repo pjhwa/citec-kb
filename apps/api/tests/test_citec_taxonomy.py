@@ -141,3 +141,20 @@ def test_severity_tier_unknown_for_unrecognized_or_blank():
     assert classify_severity_tier("LI등급") == "unknown"
     assert classify_severity_tier("") == "unknown"
     assert classify_severity_tier(None) == "unknown"
+
+
+def test_domain_hints_accessor_returns_ordered_copy_of_the_rules():
+    from app.frames import citec_taxonomy as t
+
+    hints = t.domain_hints()
+    assert isinstance(hints, tuple)
+    assert [d for _, d in hints] == list(t.CITEC_DOMAINS)
+    assert all(hasattr(p, "search") for p, _ in hints)
+    assert [p.pattern for p, _ in hints] == [p.pattern for p, _ in t._CITEC_DOMAIN_HINTS]
+    assert t.domain_hints() == hints and t.domain_hints() is not t._CITEC_DOMAIN_HINTS
+    t._CITEC_DOMAIN_HINTS.append((hints[0][0], "X"))
+    try:
+        assert len(t.domain_hints()) == len(t._CITEC_DOMAIN_HINTS)  # snapshot per call, tuple not live list
+        assert len(hints) == len(t._CITEC_DOMAIN_HINTS) - 1
+    finally:
+        t._CITEC_DOMAIN_HINTS.pop()

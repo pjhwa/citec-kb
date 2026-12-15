@@ -13,6 +13,7 @@ from pgvector.sqlalchemy import Vector
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     DateTime,
     Float,
     ForeignKey,
@@ -855,6 +856,114 @@ class DecisionNonce(Base):
 
     id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
     decision_id: Mapped[str] = mapped_column(ForeignKey("decisions.id", ondelete="CASCADE"), nullable=False)
+    issued_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    used_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True))
+
+
+class OntologyDomain(Base):
+    """온톨로지 검수 분야(시드: app.frames.citec_taxonomy). 마이그레이션 0027."""
+
+    __tablename__ = "ontology_domains"
+
+    key: Mapped[str] = mapped_column(String(64), primary_key=True)
+    label: Mapped[str] = mapped_column(String(128), nullable=False)
+    sort_order: Mapped[int] = mapped_column(Integer, nullable=False, server_default="0")
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class OntologyExpert(Base):
+    """분야 담당자 명단. 삭제 대신 active=false."""
+
+    __tablename__ = "ontology_experts"
+    __table_args__ = (UniqueConstraint("domain_key", "principal_key", name="uq_ontology_expert"),)
+
+    id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=True)
+    domain_key: Mapped[str] = mapped_column(ForeignKey("ontology_domains.key"), nullable=False)
+    principal_name: Mapped[str] = mapped_column(String(128), nullable=False)  # display value
+    principal_key: Mapped[str] = mapped_column(String(512), nullable=False)  # normalize_name(principal_name)
+    active: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="true")
+    added_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    added_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class OntologyProposal(Base):
+    """컴포넌트의 분야 소속 / 상위(broader) 제안. 열린 제안(proposed·confirmed)은 (kind, subject, value)당 하나."""
+
+    __tablename__ = "ontology_proposals"
+    __table_args__ = (
+        CheckConstraint("kind IN ('component_domain','component_broader')", name="ck_ontology_proposals_kind"),
+        CheckConstraint(
+            "status IN ('proposed','confirmed','rejected','revoked','superseded')", name="ck_ontology_proposals_status"
+        ),
+        CheckConstraint("proposer_kind IN ('rule','llm','human')", name="ck_ontology_proposals_proposer_kind"),
+        Index(
+            "uq_ontology_open_proposal", "kind", "subject", "value", unique=True,
+            postgresql_where=text("status IN ('proposed','confirmed')"),
+        ),
+        Index("ix_ontology_proposals_domain_status", "domain_key", "status"),
+        Index("ix_ontology_proposals_subject", "subject"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    kind: Mapped[str] = mapped_column(String(32), nullable=False)
+    subject: Mapped[str] = mapped_column(String(256), nullable=False)
+    value: Mapped[str] = mapped_column(String(256), nullable=False)
+    domain_key: Mapped[str] = mapped_column(ForeignKey("ontology_domains.key"), nullable=False)
+    status: Mapped[str] = mapped_column(String(16), nullable=False, server_default="proposed")
+    proposer_kind: Mapped[str] = mapped_column(String(16), nullable=False)
+    proposer_detail: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    confidence: Mapped[Optional[float]] = mapped_column(Float)
+    evidence: Mapped[dict[str, Any]] = mapped_column(JSONB, nullable=False, server_default=text("'{}'::jsonb"))
+    fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
+    current_value: Mapped[Optional[str]] = mapped_column(String(256))
+    superseded_by: Mapped[Optional[str]] = mapped_column(ForeignKey("ontology_proposals.id", ondelete="SET NULL"))
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now(), onupdate=func.now()
+    )
+
+
+class OntologyVerdict(Base):
+    """온톨로지 판정 이력. DB 트리거가 UPDATE/DELETE를 막는다(마이그레이션 0027)."""
+
+    __tablename__ = "ontology_verdicts"
+    __table_args__ = (
+        CheckConstraint("verdict IN ('confirm','reject','modify','revoke')", name="ck_ontology_verdicts_verdict"),
+        Index("ix_ontology_verdicts_proposal", "proposal_id", "decided_at"),
+    )
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("ontology_proposals.id", ondelete="RESTRICT"), nullable=False)
+    verdict: Mapped[str] = mapped_column(String(16), nullable=False)
+    final_value: Mapped[Optional[str]] = mapped_column(String(256))
+    rationale: Mapped[Optional[str]] = mapped_column(Text)
+    decided_by: Mapped[str] = mapped_column(String(128), nullable=False)
+    auth_via: Mapped[str] = mapped_column(String(16), nullable=False)
+    acted_as_admin: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default="false")
+    nonce_id: Mapped[Optional[str]] = mapped_column(String(64))
+    decided_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+
+
+class OntologyNonce(Base):
+    """온톨로지 판정용 단회 nonce(60초, 제안 한정, 발급 대상 한정)."""
+
+    __tablename__ = "ontology_nonces"
+
+    id: Mapped[str] = mapped_column(String(64), primary_key=True, default=_uuid)
+    proposal_id: Mapped[str] = mapped_column(ForeignKey("ontology_proposals.id", ondelete="CASCADE"), nullable=False)
+    issued_to: Mapped[Optional[str]] = mapped_column(String(128))
     issued_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
