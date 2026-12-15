@@ -10,6 +10,10 @@ ontology/schema.yaml 선언과 실제 Neo4j 그래프를 비교해 규칙별 위
     GRAPH_NEO4J_TEST_URI=... GRAPH_NEO4J_TEST_PASSWORD=... \\
         python scripts/verify/ontology_audit.py [--out artifacts/x.json]
     (NEO4J_URI / NEO4J_USERNAME / NEO4J_PASSWORD도 인식한다. ghost_node_audit.py와 동일)
+
+기본 --out은 현재 작업 디렉터리(CWD) 기준이다(apps/api에서 실행하면
+apps/api/artifacts/... 에 쓰인다). --out은 .md로 끝나면 안 된다 — 같은 이름의
+.md 리포트가 함께 생성되어 JSON을 덮어쓰기 때문이다.
 """
 
 from __future__ import annotations
@@ -45,11 +49,25 @@ def _connect():
         print("✗ GRAPH_NEO4J_TEST_URI/GRAPH_NEO4J_TEST_PASSWORD(또는 NEO4J_URI/NEO4J_PASSWORD)를 설정하세요",
               file=sys.stderr)
         return None
+    driver = None
     try:
-        return GraphDatabase.driver(uri, auth=(user, password))
-    except Exception as exc:  # noqa: BLE001 — 예외 메시지에 자격증명이 섞일 수 있어 타입만 출력
-        print(f"✗ Neo4j driver를 만들 수 없습니다: {type(exc).__name__}", file=sys.stderr)
+        # UNRECOGNIZED 알림(감사 쿼리가 비어 있는 그래프의 미지 라벨/관계를 조회할 때
+        # 나오는 노이즈)을 끈다. 결과는 같고, 서버 5.7+ / Bolt 5.2+가 필요하다.
+        driver = GraphDatabase.driver(
+            uri, auth=(user, password),
+            notifications_disabled_categories=["UNRECOGNIZED"],
+        )
+        driver.verify_connectivity()
+    except Exception as exc:  # noqa: BLE001 — 메시지에 URI/자격증명이 섞일 수 있어 타입만 출력
+        if driver is not None:
+            try:
+                driver.close()
+            except Exception:  # noqa: BLE001
+                pass
+        print(f"✗ Neo4j에 연결할 수 없습니다: {type(exc).__name__} "
+              "(URI/계정/비밀번호/네트워크를 확인하세요)", file=sys.stderr)
         return None
+    return driver
 
 
 def main(argv: list[str] | None = None, *, driver=None) -> int:
@@ -65,6 +83,11 @@ def main(argv: list[str] | None = None, *, driver=None) -> int:
         schema = load_schema(args.schema)
     except (SchemaError, OSError) as exc:
         print(f"✗ 스키마를 읽을 수 없습니다: {exc}", file=sys.stderr)
+        return 1
+
+    if args.out and Path(args.out).with_suffix(".md") == Path(args.out):
+        print("✗ --out은 .md가 아닌 경로여야 합니다 (같은 이름의 .md 리포트가 함께 생성됩니다)",
+              file=sys.stderr)
         return 1
 
     owns_driver = driver is None
@@ -98,7 +121,11 @@ def main(argv: list[str] | None = None, *, driver=None) -> int:
     md_path.write_text(render_markdown(report), encoding="utf-8")
 
     s = report["summary"]
-    print(f"규칙 {len(results)}개 실행 — 위반 error {s['error']} / warn {s['warn']} / info {s['info']}")
+    all_failed = bool(results) and len(report["errored_rules"]) == len(results)
+    if all_failed:
+        print(f"규칙 {len(results)}개 모두 실행 실패")
+    else:
+        print(f"규칙 {len(results)}개 실행 — 위반 error {s['error']} / warn {s['warn']} / info {s['info']}")
     for r in sorted(report["rules"], key=lambda r: (-r["count"], r["id"])):
         if r["count"] > 0:
             print(f"  [{r['severity']}] {r['id']}: {r['count']}건")
@@ -106,7 +133,7 @@ def main(argv: list[str] | None = None, *, driver=None) -> int:
         print(f"  ⚠ 실행 오류 규칙: {', '.join(report['errored_rules'])}", file=sys.stderr)
     print(f"리포트: {out_path} / {md_path}")
 
-    if results and len(report["errored_rules"]) == len(results):
+    if all_failed:
         print("✗ 모든 규칙이 실패했습니다(연결/권한 문제일 가능성)", file=sys.stderr)
         return 1
     return 0

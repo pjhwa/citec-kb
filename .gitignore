@@ -77,3 +77,6 @@ apps/api/app/.build_sha
 config/auth.json
 # 고객사 목록은 민감하다 — 형식 예시는 config/masking_dictionary.json.example
 config/masking_dictionary.json
+
+# scripts/verify/ontology_audit.py default reports (may contain node ids)
+artifacts/ontology_audit_*

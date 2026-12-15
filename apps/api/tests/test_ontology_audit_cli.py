@@ -232,6 +232,19 @@ def test_owned_driver_is_closed_even_when_rules_blow_up(tmp_path, monkeypatch):
     assert driver.closed is True
 
 
+class _VerifiableDrv:
+    def __init__(self, verify_exc=None):
+        self.verify_exc = verify_exc
+        self.closed = False
+
+    def verify_connectivity(self):
+        if self.verify_exc:
+            raise self.verify_exc
+
+    def close(self):
+        self.closed = True
+
+
 def _clear_neo4j_env(monkeypatch):
     for name in ("GRAPH_NEO4J_TEST_URI", "GRAPH_NEO4J_TEST_USER", "GRAPH_NEO4J_TEST_PASSWORD",
                  "NEO4J_URI", "NEO4J_USERNAME", "NEO4J_PASSWORD"):
@@ -270,7 +283,7 @@ def test_connect_requires_password_even_when_uri_is_set(monkeypatch, capsys):
     _clear_neo4j_env(monkeypatch)
     monkeypatch.setenv("GRAPH_NEO4J_TEST_URI", "bolt://x:7687")
     fake = types.ModuleType("neo4j")
-    fake.GraphDatabase = types.SimpleNamespace(driver=lambda *a, **k: object())
+    fake.GraphDatabase = types.SimpleNamespace(driver=lambda *a, **k: _VerifiableDrv())
     monkeypatch.setitem(sys.modules, "neo4j", fake)
     assert cli._connect() is None
     assert "NEO4J" in capsys.readouterr().err
@@ -284,11 +297,13 @@ def test_connect_uses_env_and_never_prints_password(monkeypatch, capsys):
     seen = {}
     fake = types.ModuleType("neo4j")
     fake.GraphDatabase = types.SimpleNamespace(
-        driver=lambda uri, auth: seen.update(uri=uri, auth=auth) or "DRV"
+        driver=lambda uri, auth, **kw: seen.update(uri=uri, auth=auth, kw=kw) or _VerifiableDrv()
     )
     monkeypatch.setitem(sys.modules, "neo4j", fake)
-    assert cli._connect() == "DRV"
-    assert seen == {"uri": "bolt://scratch:7687", "auth": ("neo4j", "s3cret-pw")}
+    assert isinstance(cli._connect(), _VerifiableDrv)
+    assert seen["uri"] == "bolt://scratch:7687"
+    assert seen["auth"] == ("neo4j", "s3cret-pw")
+    assert seen["kw"] == {"notifications_disabled_categories": ["UNRECOGNIZED"]}
     captured = capsys.readouterr()
     assert "s3cret-pw" not in captured.out + captured.err
 
@@ -299,7 +314,7 @@ def test_connect_failure_returns_none_without_leaking_password(monkeypatch, caps
     monkeypatch.setenv("NEO4J_URI", "bolt://x:7687")
     monkeypatch.setenv("NEO4J_PASSWORD", "s3cret-pw")
 
-    def boom(uri, auth):
+    def boom(uri, auth, **kw):
         raise RuntimeError(f"bad auth {auth}")
 
     fake = types.ModuleType("neo4j")
@@ -315,3 +330,104 @@ def test_loading_repeatedly_does_not_grow_sys_path():
     before = list(sys.path)
     _load_cli()
     assert sys.path == before
+
+
+def _fake_neo4j(monkeypatch, driver_fn):
+    fake = types.ModuleType("neo4j")
+    fake.GraphDatabase = types.SimpleNamespace(driver=driver_fn)
+    monkeypatch.setitem(sys.modules, "neo4j", fake)
+
+
+def test_out_with_md_suffix_is_rejected_before_connecting(tmp_path, monkeypatch, capsys):
+    cli = _load_cli()
+    monkeypatch.setattr(cli, "_connect", lambda: (_ for _ in ()).throw(AssertionError("no")))
+    driver = _FakeDriver(_responder)
+    out = tmp_path / "x.md"
+    assert cli.main(["--out", str(out)], driver=driver) == 1
+    assert ".md" in capsys.readouterr().err
+    assert not out.exists()
+    assert driver.queries == []
+
+
+def test_verify_connectivity_failure_returns_none_closes_and_hides_secrets(monkeypatch, capsys):
+    cli = _load_cli()
+    _clear_neo4j_env(monkeypatch)
+    monkeypatch.setenv("NEO4J_URI", "bolt://x:7687")
+    monkeypatch.setenv("NEO4J_PASSWORD", "s3cret-pw")
+    drv = _VerifiableDrv(verify_exc=RuntimeError("auth ('neo4j', 's3cret-pw') bolt://x:7687"))
+    _fake_neo4j(monkeypatch, lambda uri, auth, **kw: drv)
+    assert cli._connect() is None
+    captured = capsys.readouterr()
+    assert drv.closed is True
+    assert "RuntimeError" in captured.err and "비밀번호" in captured.err
+    assert "s3cret-pw" not in captured.out + captured.err
+    assert "bolt://x" not in captured.out + captured.err
+
+
+def test_all_rules_errored_does_not_print_clean_summary(tmp_path, capsys):
+    cli = _load_cli()
+
+    def broken(text, params):
+        raise RuntimeError("down")
+
+    assert cli.main(["--out", str(tmp_path / "o.json")], driver=_FakeDriver(broken)) == 1
+    out = capsys.readouterr().out
+    assert "모두 실행 실패" in out
+    assert "위반 error 0" not in out
+
+
+def test_zero_rules_is_not_all_errored(tmp_path, monkeypatch):
+    cli = _load_cli()
+    monkeypatch.setattr(cli, "build_rules", lambda schema: [])
+    assert cli.main(["--out", str(tmp_path / "o.json")], driver=_FakeDriver(_responder)) == 0
+
+
+def test_password_only_env_is_not_printed(monkeypatch, capsys):
+    cli = _load_cli()
+    _clear_neo4j_env(monkeypatch)
+    monkeypatch.setenv("NEO4J_PASSWORD", "s3cret-pw")
+    _fake_neo4j(monkeypatch, lambda *a, **k: _VerifiableDrv())
+    assert cli._connect() is None
+    captured = capsys.readouterr()
+    assert "s3cret-pw" not in captured.out + captured.err
+
+
+def test_username_env_and_test_user_precedence(monkeypatch):
+    cli = _load_cli()
+    _clear_neo4j_env(monkeypatch)
+    seen = {}
+    _fake_neo4j(monkeypatch, lambda uri, auth, **kw: seen.update(auth=auth) or _VerifiableDrv())
+    monkeypatch.setenv("NEO4J_URI", "bolt://x:7687")
+    monkeypatch.setenv("NEO4J_PASSWORD", "pw")
+    monkeypatch.setenv("NEO4J_USERNAME", "alice")
+    assert cli._connect() is not None
+    assert seen["auth"] == ("alice", "pw")
+    monkeypatch.setenv("GRAPH_NEO4J_TEST_USER", "scratch")
+    assert cli._connect() is not None
+    assert seen["auth"] == ("scratch", "pw")
+
+
+def test_test_uri_beats_prod_uri(monkeypatch):
+    cli = _load_cli()
+    _clear_neo4j_env(monkeypatch)
+    seen = {}
+    _fake_neo4j(monkeypatch, lambda uri, auth, **kw: seen.update(uri=uri) or _VerifiableDrv())
+    monkeypatch.setenv("NEO4J_URI", "bolt://prod:7687")
+    monkeypatch.setenv("GRAPH_NEO4J_TEST_URI", "bolt://scratch:7687")
+    monkeypatch.setenv("NEO4J_PASSWORD", "pw")
+    assert cli._connect() is not None
+    assert seen["uri"] == "bolt://scratch:7687"
+
+
+def test_korean_samples_are_written_unescaped(tmp_path):
+    cli = _load_cli()
+
+    def responder(text, params):
+        if "NOT l IN $declared" in text and "RETURN count(n)" not in text:
+            return [{"labels": ["Weird"], "id": "한글-노드"}]
+        return _responder(text, params)
+
+    out = tmp_path / "o.json"
+    assert cli.main(["--out", str(out)], driver=_FakeDriver(responder)) == 0
+    raw = out.read_text(encoding="utf-8")
+    assert "한글-노드" in raw and "\\u" not in raw
