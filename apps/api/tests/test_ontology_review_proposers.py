@@ -458,3 +458,78 @@ def test_alias_rule_is_input_order_independent():
         return sorted((d.kind, d.subject, d.value, d.domain_key, repr(sorted(d.evidence.items()))) for d in ds)
 
     assert key(RuleProposer().propose(comps)) == key(RuleProposer().propose(list(reversed(comps))))
+
+
+# ---------------------------------------------------------------- canonical precedence (review I1a)
+
+def _old_parents(components):
+    """The pre-alias rule (PR 2): canonical names only, longest tokens -> chars -> casefold. subject -> parent."""
+    from app.ontology_review.proposers import _rule_domains
+
+    info = [(c, _rule_domains(c), tokenize(c.canonical)) for c in components if c.canonical.strip()]
+    out = {}
+    for c, doms, toks in info:
+        if not doms or not toks:
+            continue
+        primary = next(iter(doms))
+        best = None
+        for other, odoms, otoks in info:
+            if other.canonical == c.canonical or not token_contains(otoks, toks) or primary not in odoms:
+                continue
+            key = (-len(otoks), -len(other.canonical), other.canonical.casefold(), other.canonical)
+            if best is None or key < best[0]:
+                best = (key, other.canonical)
+        if best:
+            out[c.canonical] = best[1]
+    return out
+
+
+def test_canonical_parent_beats_a_longer_alias_match():
+    out = propose(C("Oracle"), C("Zeta Suite", "update node", "DBMS"), C("Oracle Zeta Update Node", "DBMS"))
+    (b,) = broader(out, "Oracle Zeta Update Node")
+    assert b.value == "Oracle" and b.evidence["matched_alias"] == "Oracle"
+
+
+def test_alias_is_used_only_when_no_canonical_candidate_exists():
+    out = propose(C("Kubernetes", "k8s"), C("SKE_K8S", "SKE Kubernetes"))
+    assert [(b.value, b.evidence["matched_alias"]) for b in broader(out, "SKE_K8S")] == [("Kubernetes", "k8s")]
+    out = propose(C("Kubernetes", "k8s"), C("Docker"), C("Docker K8S Node"))
+    assert [b.value for b in broader(out, "Docker K8S Node")] == ["Docker"]  # canonical Docker, not alias k8s
+
+
+def test_realistic_set_old_parent_subjects_keep_the_identical_parent_and_new_links_are_parentless_only():
+    import json
+    import pathlib
+
+    raw = json.loads((pathlib.Path(__file__).parent / "data" / "ontology_alias_realistic_set.json").read_text("utf-8"))
+    comps = [Component(t["canonical"], tuple(t.get("variants", []))) for t in raw["terms"]]
+    old = _old_parents(comps)
+    new = {d.subject: d for d in RuleProposer().propose(comps) if d.kind == "component_broader"}
+    assert old, "fixture must contain subjects that had a parent before"
+    for subject, parent in old.items():
+        assert new[subject].value == parent, subject
+    added = set(new) - set(old)
+    assert added, "fixture must exercise at least one alias-only link"
+    for s in added:
+        assert new[s].evidence["matched_alias"] != new[s].value  # reached through a variant
+    assert set(old) <= set(new)
+
+
+def test_flag_off_equivalence_with_variants_present_for_every_old_parent_subject():
+    # variants everywhere, longer aliases than canonicals: old parents must not move
+    comps = [C("Linux", "리눅스", "gnu linux kernel"), C("Linux Kernel", "kernel", "linux kernel"),
+             C("RHEL", "Red Hat Enterprise Linux", "redhat linux"), C("RHEL 8 Kernel Update", "리눅스")]
+    old = _old_parents(comps)
+    new = {d.subject: d.value for d in RuleProposer().propose(comps) if d.kind == "component_broader"}
+    for s, p in old.items():
+        assert new[s] == p
+
+
+def test_matched_alias_is_stored_normalized_but_does_not_touch_the_fingerprint():
+    import unicodedata
+
+    messy = "  " + unicodedata.normalize("NFD", "넷앱") + "  클러스터 "
+    out = propose(C("Oracle", messy), C("Pre 넷앱 클러스터 Post", "DBMS"))
+    (b,) = broader(out, "Pre 넷앱 클러스터 Post")
+    assert b.evidence["matched_alias"] == unicodedata.normalize("NFC", "넷앱 클러스터")
+    assert b.fingerprint_evidence == {"rule": "name_containment", "contained": "Oracle", "primary_domain": "Database"}

@@ -254,11 +254,11 @@ def test_no_db_lock_and_no_open_transaction_while_the_llm_is_called():
 
 def test_open_duplicate_and_rejected_fingerprint_are_skipped():
     confirm_domains()
-    # a rule proposal for the same (subject, value) is created first in the same run: the LLM duplicate is skipped
+    # a rule proposal for the subject is created first in the same run: the LLM stage does not even ask about it
     rep = run([RuleProposer(), broader(Fake(parent_rac))])
     rule_rows = [r for r in rows() if r[4] == "rule"]
     assert {(r[0], r[1]) for r in rule_rows} >= {(f"{PFX} Oracle RAC", f"{PFX} Oracle")}
-    assert rep.skipped_duplicate >= 1
+    assert rep.llm["broader"]["excluded_same_run"] >= 1
     assert [r for r in rows() if r[4] == "llm" and r[0] == f"{PFX} Oracle RAC"] == []
     # a rejected LLM proposal with the same fingerprint is not revived (even after a retry with other confidence)
     with session_scope() as s:
@@ -368,6 +368,120 @@ def test_previously_open_old_style_proposal_is_not_duplicated_by_the_alias_rule(
     assert rep.skipped_duplicate >= 1 and len(rows()) == 1
 
 
+# ------------------------------------------------------------------ no competing parents (review I1b / I1c)
+
+ALIAS_COMPS = [Component("Zzbr Oracle", ("zzbrora",)), Component("Zzbr Zzbrora Node", ("DBMS",))]
+CANON_COMPS = comps("Zzbr Oracle", "Zzbr Oracle RAC")
+
+
+@pytest.mark.parametrize("status", ["proposed", "confirmed"])
+@pytest.mark.parametrize("components,subject", [(ALIAS_COMPS, "Zzbr Zzbrora Node"), (CANON_COMPS, "Zzbr Oracle RAC")])
+def test_rule_never_adds_a_second_parent_for_a_subject_with_an_open_or_confirmed_parent(status, components, subject):
+    confirm("component_broader", subject, "Zzbr MySQL", "Database", status=status)  # a DIFFERENT value
+    rep = run([RuleProposer()], components=components)
+    assert [(r[0], r[1], r[3]) for r in rows()] == [(subject, "Zzbr MySQL", status)]
+    assert rep.skipped_duplicate >= 1
+
+
+def test_rule_still_proposes_when_the_only_earlier_parent_was_rejected_or_revoked():
+    confirm("component_broader", "Zzbr Oracle RAC", "Zzbr MySQL", "Database", status="rejected")
+    confirm("component_broader", "Zzbr Oracle RAC", "Zzbr Other", "Database", status="revoked")
+    run([RuleProposer()], components=CANON_COMPS)
+    assert [(r[1], r[3]) for r in rows() if r[4] == "rule"] == [("Zzbr Oracle", "proposed")]
+
+
+def test_same_run_rule_and_llm_leave_exactly_one_open_parent_for_the_subject():
+    confirm_domains()
+    f = Fake(lambda comp, cands, dom: f"{PFX} MySQL" if comp == f"{PFX} Oracle RAC" else None)
+    rep = run([RuleProposer(), broader(f)])
+    mine = [r for r in rows() if r[0] == f"{PFX} Oracle RAC" and r[3] in ("proposed", "confirmed")]
+    assert [(r[1], r[4]) for r in mine] == [(f"{PFX} Oracle", "rule")]
+    asked = [c["component"] for d in f.broader_prompts for c in d["components"]]
+    assert f"{PFX} Oracle RAC" not in asked and rep.llm["broader"]["excluded_same_run"] == 2  # RAC and NetApp Cluster
+
+
+def test_llm_still_asks_when_the_rule_draft_for_the_subject_is_rejected():
+    confirm_domains()
+    old = {"rule": "name_containment", "contained": f"{PFX} Oracle", "primary_domain": "Database"}
+    with session_scope() as s:
+        s.add(OntologyProposal(kind="component_broader", subject=f"{PFX} Oracle RAC", value=f"{PFX} Oracle",
+                               domain_key="Database", status="rejected", proposer_kind="rule",
+                               proposer_detail={}, evidence=old,
+                               fingerprint=fingerprint("component_broader", f"{PFX} Oracle RAC", f"{PFX} Oracle", old)))
+    f = Fake(lambda comp, cands, dom: f"{PFX} MySQL" if comp == f"{PFX} Oracle RAC" else None)
+    rep = run([RuleProposer(), broader(f)])
+    assert rep.skipped_rejected >= 1
+    assert [(r[0], r[1], r[4]) for r in rows() if r[3] == "proposed" and r[0] == f"{PFX} Oracle RAC"] == [
+        (f"{PFX} Oracle RAC", f"{PFX} MySQL", "llm")]
+
+
+def test_two_drafts_for_one_subject_in_one_run_keep_only_the_first():
+    from app.ontology_review.proposers import ProposalDraft
+
+    class Stub:
+        def propose(self, comps):
+            return [ProposalDraft("component_broader", f"{PFX} Oracle RAC", v, "Database", "rule", {}, None,
+                                  {"rule": "stub"}) for v in (f"{PFX} Oracle", f"{PFX} MySQL")]
+
+    rep = run([Stub()], components=CANON_COMPS)
+    assert [(r[0], r[1]) for r in rows()] == [(f"{PFX} Oracle RAC", f"{PFX} Oracle")]
+    assert rep.created == 1 and rep.skipped_duplicate == 1
+
+
+def test_llm_still_asks_when_the_rule_draft_of_the_subject_lands_in_an_inactive_domain():
+    confirm("component_domain", f"{PFX} Oracle RAC", "Storage", "Storage")
+    confirm("component_domain", f"{PFX} NetApp", "Storage", "Storage")
+    with session_scope() as s:
+        s.execute(text("UPDATE ontology_domains SET active = false WHERE key = 'Database'"))
+    f = Fake(lambda comp, cands, dom: f"{PFX} NetApp" if comp == f"{PFX} Oracle RAC" else None)
+    rep = run([RuleProposer(), broader(f)], components=comps(f"{PFX} Oracle", f"{PFX} Oracle RAC", f"{PFX} NetApp"))
+    assert rep.skipped_unknown_domain >= 1
+    assert [(r[0], r[1], r[4]) for r in rows()] == [(f"{PFX} Oracle RAC", f"{PFX} NetApp", "llm")]
+
+
+def test_subject_with_only_a_confirmed_parent_is_not_asked():
+    confirm_domains()
+    confirm("component_broader", f"{PFX} MySQL", f"{PFX} Oracle", "Database")
+    f = Fake()
+    rep = run([broader(f)])
+    asked = [c["component"] for d in f.broader_prompts for c in d["components"]]
+    assert f"{PFX} MySQL" not in asked and rep.llm["broader"]["excluded"] == 1
+
+
+def test_cycle_prefilter_follows_a_modified_confirmed_parent_current_value():
+    confirm_domains()
+    with session_scope() as s:  # confirmed with a modified value: effective parent of RAC is Oracle
+        s.add(OntologyProposal(kind="component_broader", subject=f"{PFX} Oracle RAC", value=f"{PFX} MySQL",
+                               current_value=f"{PFX} Oracle", domain_key="Database", status="confirmed",
+                               proposer_kind="human", proposer_detail={}, evidence={},
+                               fingerprint=fingerprint("component_broader", "x", "y", {"s": 1})))
+    f = Fake(lambda comp, cands, dom: f"{PFX} Oracle RAC" if comp == f"{PFX} Oracle" else None)
+    rep = run([broader(f)])
+    assert rep.llm["broader"]["skipped_cycle"] == 1
+    assert [r for r in rows() if r[4] == "llm" and r[0] == f"{PFX} Oracle"] == []
+
+
+def test_domain_stage_elapsed_is_recorded_and_consumed_by_the_broader_deadline():
+    class Clock:
+        t = 0.0
+
+        def __call__(self):
+            return self.t
+
+    clock = Clock()
+    names = [f"{PFX} N{i}" for i in range(5)]
+    for n in names:
+        confirm("component_domain", n, "Database", "Database")
+    f = Fake()
+    f.on_call = lambda: setattr(clock, "t", clock.t + 100)
+    dom = domain_llm(f, deadline_seconds=250, clock=clock)
+    br = broader(f, deadline_seconds=250, clock=clock, batch_size=1)
+    rep = run([dom, br], components=comps(*names) + [Component("Zzqx Br Alpha")])
+    assert dom.elapsed == 100 and f.domain_calls == 1
+    assert f.broader_calls == 2  # 100 (domain) + 100 + 100 >= 250: the third broader call is not started
+    assert rep.llm["broader"]["deadline_reached"] is True
+
+
 # ------------------------------------------------------------------ settings, API and CLI wiring
 
 @pytest.fixture()
@@ -452,6 +566,40 @@ def test_cli_flags(wiring, capsys):
     calls = fake.calls
     assert cli.main(["generate"]) == 0
     assert fake.calls == calls  # everything already asked
+
+
+def _install_probe(fake):
+    probe = {"lock": [], "idle": []}
+
+    def check():
+        with session_scope() as s2:
+            probe["lock"].append(s2.execute(text(
+                "SELECT pg_try_advisory_xact_lock(hashtext('ontology_review.generate'))")).scalar())
+        with session_scope() as s3:
+            probe["idle"].append(s3.execute(text(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() "
+                "AND pid <> pg_backend_pid() AND state LIKE 'idle in transaction%'")).scalar())
+
+    fake.on_call = check
+    return probe
+
+
+def test_no_db_lock_or_open_transaction_during_broader_calls_through_the_cli(wiring):
+    fake, make = wiring
+    make()
+    probe = _install_probe(fake)
+    assert cli.main(["generate"]) == 0
+    assert fake.broader_calls >= 1 and len(probe["lock"]) == fake.calls
+    assert all(probe["lock"]) and probe["idle"] == [0] * len(probe["idle"])
+
+
+def test_no_db_lock_or_open_transaction_during_broader_calls_through_the_api(wiring):
+    fake, make = wiring
+    c = make()
+    probe = _install_probe(fake)
+    assert c.post(f"{P}/generate").status_code == 200
+    assert fake.broader_calls >= 1 and len(probe["lock"]) == fake.calls
+    assert all(probe["lock"]) and probe["idle"] == [0] * len(probe["idle"])
 
 
 def test_cli_shared_budget_is_visible_in_the_report(wiring, capsys):

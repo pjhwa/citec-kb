@@ -12,6 +12,7 @@ from app.ontology_review import factory
 from app.ontology_review.llm_broader import (
     BROADER_PROMPT_VERSION,
     MAX_CANDIDATES,
+    _pick_candidates,
     BroaderContext,
     LLMBroaderProposer,
     build_broader_prompt,
@@ -543,6 +544,84 @@ def test_relevant_candidates_survive_the_cap_and_validation_uses_the_sent_list_o
     p2 = mk(f2, batch_size=50)
     assert p2.propose(lex(*names), context=ctx({"Database": names}, asked=asked)) == []
     assert p2.last_asks[("Zeta Oracle RAC", "Database")] == "discarded"
+
+
+def test_exactly_max_candidates_is_not_capped_and_one_more_is():
+    for n, expected in ((MAX_CANDIDATES, 0), (MAX_CANDIDATES + 1, 1)):
+        names = [f"Zq{i:04d} Item" for i in range(n)]
+        f = Fake()
+        p = mk(f, batch_size=50)
+        p.propose(lex(*names), context=ctx({"Database": names}, asked={(x, "Database") for x in names[1:]}))
+        assert p.last_stats["candidates_capped"] == expected
+        assert len(data(f.users[0])["candidates"]) == min(n, MAX_CANDIDATES)
+
+
+def test_cap_tiebreak_is_casefolded_name_then_name_for_mixed_case_names():
+    names = [f"Bx{i:03d}" for i in range(105)] + [f"ay{i:03d}" for i in range(105)]  # raw order: 'B' < 'a'
+    f = Fake()
+    p = mk(f, batch_size=1)
+    asked = {(x, "Database") for x in names if x != "Bx000"}
+    p.propose(lex(*names), context=ctx({"Database": names}, asked=asked))
+    sent = [c["name"] for c in data(f.users[0])["candidates"]]
+    others = sorted((n for n in names if n != "Bx000"), key=lambda n: (n.casefold(), n))
+    assert sent == ["Bx000"] + others[:MAX_CANDIDATES - 1]  # the subject itself shares its own tokens: first
+    assert sent[1].startswith("ay") and "Bx001" not in sent[:50]
+
+
+def test_cap_keeps_the_true_parents_when_many_candidates_share_common_tokens():
+    import random
+
+    rnd = random.Random(3)
+    fams = [f"Prod{chr(65 + i % 26)}{chr(97 + i // 26)}" for i in range(80)]
+    members = []
+    for fam in fams:
+        members.append(C(fam))
+        for k in range(6):
+            members.append(C(f"{fam} {rnd.choice(['Cluster', 'Node', 'Agent', 'Backup', 'Snapshot', 'Patch'])} {k}"))
+    subjects = sorted((m for m in members if " " in m.canonical), key=lambda m: m.canonical)
+    miss = 0
+    for i in range(0, len(subjects), 20):
+        batch = subjects[i:i + 20]
+        cands, capped = _pick_candidates(members, batch)
+        assert capped and len(cands) == MAX_CANDIDATES
+        names = {c.canonical for c in cands}
+        miss += sum(1 for s in batch if s.canonical.split(" ")[0] not in names)
+    assert miss == 0
+
+
+def test_cap_ranks_contained_candidates_first_then_rarer_shared_tokens():
+    filler = [C(f"Filler{i:04d} Common") for i in range(MAX_CANDIDATES)]
+    members = filler + [C("Rare"), C("Common"), C("Alias Holder", "rareword")]
+    subject = C("Zed Rare Common Rareword Node")
+    cands, capped = _pick_candidates(members + [subject], [subject])
+    names = [c.canonical for c in cands]
+    assert capped
+    assert set(names[:3]) == {"Rare", "Common", "Alias Holder"}   # tier 1: canonical or alias contained in subject
+    assert "Zed Rare Common Rareword Node" in names[:6]           # tier 2: shares tokens (itself)
+    rare_first = [C("Aaa Rarex")] + [C(f"Bbb{i:04d} Common") for i in range(MAX_CANDIDATES)] + [C("Zzz Rarex")]
+    subj = C("Qq Rarex Common Zz")
+    names = [c.canonical for c in _pick_candidates(rare_first + [subj], [subj])[0]]
+    # tier 2 ordering by rarity: candidates sharing the rare token precede those sharing only 'common'
+    assert names.index("Aaa Rarex") < names.index("Bbb0000 Common") and names.index("Zzz Rarex") < names.index("Bbb0000 Common")
+
+
+def test_subjects_claimed_earlier_in_the_run_are_not_asked():
+    f = Fake(pick_oracle)
+    p = mk(f)
+    out = p.propose(lex("Oracle", "Oracle RAC", "MySQL"), context=ctx(DB), claimed_subjects=frozenset({"Oracle RAC"}))
+    assert "Oracle RAC" not in [c["component"] for c in data(f.users[0])["components"]]
+    assert p.last_stats["excluded_same_run"] == 1 and out == []
+
+
+def test_nfd_parent_reply_is_accepted_and_mapped_to_the_nfc_candidate_name():
+    import unicodedata
+
+    nfc = unicodedata.normalize("NFC", "한국 DB")
+    nfd = unicodedata.normalize("NFD", "한국 DB")
+    assert nfc != nfd
+    out, discarded, _, outcomes = parse([item(parent=nfd)], cands={nfc: nfc, "Oracle": "Oracle"})
+    assert out == [("Oracle RAC", nfc, 0.9, None)] and discarded == 0 and outcomes == {"Oracle RAC": "proposed"}
+    assert out[0][1] == nfc and out[0][1] != nfd
 
 
 # ---------------------------------------------------------------- never creates components

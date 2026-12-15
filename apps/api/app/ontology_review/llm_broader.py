@@ -48,7 +48,7 @@ from app.ontology_review.llm_proposer import (
     _json_line,
     _variants,
 )
-from app.ontology_review.proposers import Component, ProposalDraft, tokenize
+from app.ontology_review.proposers import Component, ProposalDraft, token_contains, tokenize
 
 logger = logging.getLogger("citec.ontology_review.llm_broader")
 
@@ -201,23 +201,47 @@ def _tokens_of(c: Component) -> set[str]:
 
 def _pick_candidates(members: Sequence[Component], batch: Sequence[Component]) -> tuple[list[Component], bool]:
     """The candidate list of one prompt: all same-domain components when there are at most MAX_CANDIDATES,
-    otherwise the MAX_CANDIDATES most relevant ones (sharing a token with the batch's names/variants first, then
-    alphabetical by casefolded name). Deterministic; returns (candidates, was_capped)."""
+    otherwise the MAX_CANDIDATES most relevant ones. Deterministic; returns (candidates, was_capped).
+
+    Ranking (best first): (1) candidates whose canonical name or a variant is a contiguous token run inside some
+    subject of the batch (the likely parents), (2) candidates sharing tokens with the batch, rarest shared token
+    first (inverse document frequency among the domain's candidates, so a token like `cluster` that most names
+    carry does not crowd out a rare one), (3) everyone else by casefolded name, then name."""
     ordered = sorted(members, key=lambda c: (c.canonical.casefold(), c.canonical))
     if len(ordered) <= MAX_CANDIDATES:
         return ordered, False
+    n = len(ordered)
+    tok = {c.canonical: _tokens_of(c) for c in ordered}
+    df: dict[str, int] = {}
+    for ts in tok.values():
+        for t in ts:
+            df[t] = df.get(t, 0) + 1
+    idf = {t: math.log(n / d) for t, d in df.items()}
+    subj_toks = [tokenize(s.canonical) for s in batch]
     want: set[str] = set()
-    for c in batch:
-        want |= _tokens_of(c)
-    ranked = sorted(ordered, key=lambda c: (0 if want & _tokens_of(c) else 1, c.canonical.casefold(), c.canonical))
-    return ranked[:MAX_CANDIDATES], True
+    for s in batch:
+        want |= _tokens_of(s)
+
+    def rank(c: Component) -> tuple:
+        names = [tokenize(c.canonical), *(tokenize(v) for v in c.variants)]
+        if any(t and token_contains(t, st) for t in names for st in subj_toks):
+            tier, rare = 0, (0.0, 0.0)
+        else:
+            shared = [idf[t] for t in tok[c.canonical] if t in want]
+            if shared:
+                tier, rare = 1, (-round(max(shared), 9), -round(sum(shared), 9))
+            else:
+                tier, rare = 2, (0.0, 0.0)
+        return (tier, rare, c.canonical.casefold(), c.canonical)
+
+    return sorted(ordered, key=rank)[:MAX_CANDIDATES], True
 
 
 def _new_stats() -> dict[str, Any]:
     return {"calls": 0, "batches_failed": 0, "discarded_items": 0, "null": 0, "proposed": 0, "truncated": False,
             "unavailable": False, "excluded": 0, "skipped_already_asked": 0, "skipped_oversized": 0,
             "skipped_collision": 0, "skipped_small_domain": 0, "skipped_not_in_lexicon": 0,
-            "skipped_oversized_domain": 0, "skipped_cycle": 0, "candidates_capped": 0,
+            "skipped_oversized_domain": 0, "excluded_same_run": 0, "skipped_cycle": 0, "candidates_capped": 0,
             "deadline_reached": False, "aborted_after_failures": False}
 
 
@@ -261,7 +285,8 @@ class LLMBroaderProposer:
         return load_broader_context(session, self.prompt_version, retry=retry)
 
     def propose(self, components: Sequence[Component], *, context: BroaderContext, calls_used: int = 0,
-                elapsed_used: float = 0.0, prior_unavailable: bool = False) -> list[ProposalDraft]:
+                elapsed_used: float = 0.0, prior_unavailable: bool = False,
+                claimed_subjects: frozenset = frozenset()) -> list[ProposalDraft]:
         stats = self.last_stats = _new_stats()
         asks = self.last_asks = {}
         self.elapsed = 0.0
@@ -302,6 +327,8 @@ class LLMBroaderProposer:
             for c in usable:
                 if c.canonical in context.open_broader_subjects:
                     stats["excluded"] += 1
+                elif c.canonical in claimed_subjects:  # an earlier stage of THIS run already proposes a parent
+                    stats["excluded_same_run"] += 1
                 elif (c.canonical, domain) in context.asked:
                     stats["skipped_already_asked"] += 1
                 else:
