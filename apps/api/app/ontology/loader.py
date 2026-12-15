@@ -66,7 +66,7 @@ class Schema:
 
 
 def _ident(value: Any, what: str) -> str:
-    if not isinstance(value, str) or not IDENT_RE.match(value):
+    if not isinstance(value, str) or not IDENT_RE.fullmatch(value):
         raise SchemaError(f"{what}: invalid identifier {value!r}")
     return value
 
@@ -80,9 +80,15 @@ def _severity(raw: dict) -> str:
 
 def _parse_classes(data: dict) -> dict[str, ClassDef]:
     classes: dict[str, ClassDef] = {}
-    for name, spec in (data.get("classes") or {}).items():
+    raw = data.get("classes")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise SchemaError("classes must be a mapping")
+    for name, spec in raw.items():
         _ident(name, "class name")
-        spec = spec or {}
+        if not isinstance(spec, dict):
+            raise SchemaError(f"class {name}: spec must be a mapping")
         key = _ident(spec.get("key"), f"class {name} key")
         kind = spec.get("kind", "entity")
         if kind not in CLASS_KINDS:
@@ -95,16 +101,22 @@ def _parse_classes(data: dict) -> dict[str, ClassDef]:
 
 def _parse_relations(data: dict, classes: dict[str, ClassDef]) -> dict[str, RelationDef]:
     relations: dict[str, RelationDef] = {}
-    for name, spec in (data.get("relations") or {}).items():
+    raw = data.get("relations")
+    if raw is None:
+        raw = {}
+    if not isinstance(raw, dict):
+        raise SchemaError("relations must be a mapping")
+    for name, spec in raw.items():
         _ident(name, "relation name")
-        spec = spec or {}
+        if not isinstance(spec, dict):
+            raise SchemaError(f"relation {name}: spec must be a mapping")
         ends: dict[str, tuple[str, ...]] = {}
         for side in ("from", "to"):
             labels = spec.get(side)
             if not isinstance(labels, list) or not labels:
                 raise SchemaError(f"relation {name}: '{side}' must be a non-empty list")
             for label in labels:
-                if label not in classes:
+                if not isinstance(label, str) or label not in classes:
                     raise SchemaError(f"relation {name}: unknown class {label!r} in '{side}'")
             ends[side] = tuple(labels)
         relations[name] = RelationDef(name=name, from_labels=ends["from"], to_labels=ends["to"])
@@ -116,7 +128,12 @@ def _parse_constraints(
 ) -> tuple[Constraint, ...]:
     seen: set[str] = set()
     out: list[Constraint] = []
-    for raw in data.get("constraints") or []:
+    raw_list = data.get("constraints")
+    if raw_list is None:
+        raw_list = []
+    if not isinstance(raw_list, list):
+        raise SchemaError("constraints must be a list")
+    for raw in raw_list:
         if not isinstance(raw, dict):
             raise SchemaError("constraint must be a mapping")
         cid = raw.get("id")
@@ -132,7 +149,7 @@ def _parse_constraints(
 
         if kind in ("required_property", "required_relation"):
             class_name = raw.get("class")
-            if class_name not in classes:
+            if not isinstance(class_name, str) or class_name not in classes:
                 raise SchemaError(f"constraint {cid}: unknown class {class_name!r}")
         else:
             class_name = None
@@ -144,7 +161,7 @@ def _parse_constraints(
             ))
         elif kind == "required_relation":
             relation = raw.get("relation")
-            if relation not in relations:
+            if not isinstance(relation, str) or relation not in relations:
                 raise SchemaError(f"constraint {cid}: unknown relation {relation!r}")
             direction = raw.get("direction", "out")
             if direction not in DIRECTIONS:
@@ -180,10 +197,36 @@ def parse_schema(data: Any) -> Schema:
     return Schema(version=version, classes=classes, relations=relations, constraints=constraints)
 
 
+class _UniqueKeyLoader(yaml.SafeLoader):
+    """매핑의 중복 키를 어느 깊이에서든 거부한다(기본 동작은 조용히 덮어씀)."""
+
+
+def _construct_unique_mapping(loader: _UniqueKeyLoader, node: yaml.MappingNode, deep: bool = False):
+    loader.flatten_mapping(node)
+    seen: set = set()
+    for key_node, _ in node.value:
+        key = loader.construct_object(key_node, deep=True)
+        try:
+            dup = key in seen
+        except TypeError:
+            continue  # 해시 불가 키는 아래 기본 생성기가 오류로 처리한다
+        if dup:
+            raise yaml.constructor.ConstructorError(
+                None, None, f"duplicate key {key!r}", key_node.start_mark
+            )
+        seen.add(key)
+    return yaml.SafeLoader.construct_mapping(loader, node, deep=deep)
+
+
+_UniqueKeyLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG, _construct_unique_mapping
+)
+
+
 def load_schema(path: str | Path) -> Schema:
     try:
         with open(path, encoding="utf-8") as f:
-            data = yaml.safe_load(f)
+            data = yaml.load(f, Loader=_UniqueKeyLoader)  # noqa: S506 - SafeLoader 하위 클래스
     except yaml.YAMLError as exc:
         raise SchemaError(f"invalid YAML in {path}: {exc}") from exc
     return parse_schema(data)
