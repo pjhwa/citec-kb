@@ -345,6 +345,8 @@
     }
 
     function mcpServerUrl() {
+      // HTTPS(옵션 B)로 접속 중이면 같은 origin의 /mcp, 아니면 기존 8577 직접 접속
+      if (location.protocol === "https:") return `${location.origin}/mcp`;
       const host = location.hostname || "localhost";
       return `http://${host}:8577/mcp`;
     }

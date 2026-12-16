@@ -1,0 +1,15 @@
+# HTTPS 오버레이(B안): 웹 nginx 컨테이너가 TLS 종단 + /mcp 프록시.
+# 기본 docker-compose.yml 위에 얹는다. 활성화는 .env 에 아래 한 줄:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml
+# (그러면 git_pull_deploy.sh 등 `docker compose` 를 쓰는 모든 스크립트가 자동으로 오버레이를 읽는다.)
+# 절차·검증·롤백: docs/WEB_TLS_OPTION_B_20261216.md
+services:
+  web:
+    ports:
+      - "${WEB_TLS_PORT:-443}:443"
+      # 선택: http→https 리다이렉트. 호스트 80이 비어 있을 때만 주석 해제.
+      # - "${WEB_REDIRECT_PORT:-80}:81"
+    volumes:
+      # 같은 target 이므로 기본 nginx.conf 마운트를 대체한다
+      - ./apps/web/nginx-tls.conf:/etc/nginx/conf.d/default.conf:ro
+      - ${TLS_CERT_DIR:-./certs}:/etc/nginx/certs:ro

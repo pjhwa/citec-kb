@@ -77,7 +77,8 @@ services:
       AUTH_MODE: ${AUTH_MODE:-off}
       MOCK_OIDC_ENABLED: ${MOCK_OIDC_ENABLED:-false}
     ports:
-      - "8573:8000"
+      # API_BIND_ADDR=127.0.0.1 이면 호스트 밖에서 8573 직접 접속 차단 (HTTPS 적용 시 docs/WEB_TLS_OPTION_B_20261216.md)
+      - "${API_BIND_ADDR:-0.0.0.0}:8573:8000"
     volumes:
       - ./config:/app/config:ro
       # RW: bundle/lexicon/capacity seed writes
@@ -137,7 +138,8 @@ services:
   web:
     image: nginx:1.30.7-alpine
     ports:
-      - "8572:80"
+      # WEB_BIND_ADDR=127.0.0.1 이면 평문 8572는 호스트 내부(헬스체크·배포 스크립트)용으로만 남는다
+      - "${WEB_BIND_ADDR:-0.0.0.0}:8572:80"
     volumes:
       - ./apps/web/public:/usr/share/nginx/html:ro
       - ./apps/web/nginx.conf:/etc/nginx/conf.d/default.conf:ro
@@ -162,7 +164,7 @@ services:
       MCP_PORT: "8100"
       MCP_TRANSPORT: ${MCP_TRANSPORT:-streamable-http}
     ports:
-      - "8577:8100"
+      - "${MCP_BIND_ADDR:-0.0.0.0}:8577:8100"
     volumes:
       # server.py mount: MCP logic can ship with code bundle; pip deps still need docker-mcp
       - ./mcp-server/server.py:/app/server.py:ro
