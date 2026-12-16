@@ -1,7 +1,7 @@
 # 온톨로지 분야별 전문가 확정 (Ontology expert review)
 
 설계: `docs/superpowers/specs/2026-12-15-ontology-expert-review-design.md`, 계획: `docs/superpowers/plans/2026-12-15-ontology-expert-review.md`.
-이 문서는 PR 1(핵심: 모델·서비스·API·규칙 제안기·CLI), PR 2(화면), PR 5(사람 제안 입력 폼·필터·컴포넌트 검색·바로잡기)까지 반영한다. 이후 PR이 갱신한다.
+이 문서는 PR 1(핵심: 모델·서비스·API·규칙 제안기·CLI), PR 2(화면), PR 5(사람 제안 입력 폼·필터·컴포넌트 검색·바로잡기), PR 6(별칭 인식 상위 규칙·LLM 상하위 제안기)까지 반영한다. 이후 PR이 갱신한다.
 
 ## 개요
 
@@ -253,6 +253,8 @@ docker compose exec -T -e ONTOLOGY_LLM_ENABLED=true -e ONTOLOGY_LLM_BROADER_ENAB
 
 **전송 데이터**: 하위 컴포넌트의 **이름·변형어**, 같은 분야 후보의 **이름·변형어(후보당 최대 4개)**, 그 분야 키뿐이다. 문서·사용자·티켓은 보내지 않는다. 이름·변형어·분야 키는 모두 `BEGIN_DATA`/`END_DATA` 사이 한 줄 JSON으로만 들어가고 `< > ` & U+2028/2029/0085`는 이스케이프된다(분야 단계와 같은 도우미).
 
+**화면**: 상하위 LLM 제안은 분야 제안과 **같은 검수 큐**에 `component_broader` 카드로 나타나며 제안자 배지는 "LLM"이다(필터 `제안자=LLM`, 종류=상위 컴포넌트로 따로 볼 수 있다). 카드에는 신뢰도 칩, `LLM: model=… · prompt_version=…`, 모델이 준 짧은 근거(`LLM 근거: …`)가 보이고, 별칭으로 맞은 규칙 제안은 `이름 포함 관계: <상위> (별칭 <별칭>로 일치)`로 표시된다. 값은 모두 textContent로만 넣어 이름·근거 문자열이 마크업으로 해석되지 않는다. 확정·반려·수정·바로잡기는 분야 제안과 같은 흐름이다(수정·바로잡기 값은 PR 5의 `lexicon_terms` 검증을 받는다).
+
 **보고서**: `llm.broader` 하위 객체 — `calls`, `proposed`, `null`(모델이 null), `discarded_items`, `batches_failed`, `truncated`, `deadline_reached`, `aborted_after_failures`, `unavailable`, `excluded`(열린·확정 상위 제안이 있어 대상 아님), `excluded_same_run`(같은 실행의 앞 단계가 이미 상위 제안을 만들 예정이라 묻지 않음), `skipped_already_asked`, `skipped_small_domain`, `skipped_not_in_lexicon`, `skipped_oversized`, `skipped_collision`, `skipped_oversized_domain`, `skipped_cycle`, `candidates_capped`. CLI 출력은 `... llm: ...  broader: ...` 순이다.
 
 **첫 실행 권장**: 담당자가 분야를 확정한 **뒤에**, `ONTOLOGY_LLM_MAX_CALLS=1`로 **CLI**에서 한 번 돌려 `broader: batches_failed`/`discarded_items`/`null` 비율을 보고 검수 큐의 품질을 확인한 뒤 상한을 올린다. 이 단계도 가짜 클라이언트로만 검증했고 실제 모델 호출은 한 번도 하지 않았다.
@@ -265,6 +267,7 @@ docker compose exec -T -e ONTOLOGY_LLM_ENABLED=true -e ONTOLOGY_LLM_BROADER_ENAB
 - `AUTH_MODE` 값 `false`/`0`을 `app/auth/deps.py`의 역할 게이트는 "꺼짐"으로 보지만 `principal.py`와 `authz`는 그렇게 보지 않는다(기존 인증 계층의 불일치). 이 값으로는 운영하지 말고 `off` 또는 켜진 모드를 쓴다. 이 기능에서 판정 경로(nonce/verdict/revoke)는 이 경우에도 닫힌 쪽으로 실패한다.
 - 담당자가 없는 분야로 라우팅된 제안은 판정할 수 없고 `GET /metrics`의 `domains_without_experts`에서 보이며, 화면은 경고를 띄우고 그 분야의 판정 버튼을 끈다.
 - 규칙 제안기(키워드 규칙 + 이름 포함 관계)가 기본이고 LLM 제안기는 선택이다. 정밀도는 키워드 품질에 달려 있어 전문가 반려가 정상 흐름이다.
+- 사람 제안(`POST /proposals`, 바로잡기)은 PR 5부터 이름이 `lexicon_terms`에 있어야 하지만 **LLM·규칙 제안기는 이 검증을 거치지 않고** 렉시콘에 있는 이름만 만든다(LLM 상하위 단계는 렉시콘에 없는 확정 컴포넌트를 보내지도 않는다). LLM 상하위 제안은 분야 확정 이후에만 생기므로 분야 제안이 확정되기 전의 새 컴포넌트에는 상위 제안이 없다(사람 제안 폼으로 보강).
 - `modify`는 `component_broader`만, 분야 변경은 불가(반려 + 새 사람 제안 — PR 5부터 "바로잡기"가 이를 한 번에 한다).
 - 바로잡기는 기존 제안의 분야 담당자만 실행할 수 있다. 담당자가 없는 분야로는 `correct`가 409로 거부되어 "확정할 수 없는 교체 제안"이 생기지 않는다. 다만 `POST /proposals`(새 제안)는 담당자 없는 분야로도 허용된다(큐에 보이고 `domains_without_experts`에 표시되지만 담당자가 등록되기 전에는 확정할 수 없다). 화면은 담당자 없는 분야 옵션에 "(담당자 없음)"을 붙이고, 새 제안 폼은 경고와 토스트("담당자 미등록 — 담당자를 등록해야 확정할 수 있습니다")로, 바로잡기 폼은 옵션 비활성화로 알린다(`GET /metrics` 기준).
 

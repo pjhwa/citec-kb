@@ -307,7 +307,10 @@
       out.push(h("div", { cls: "evl" }, "맞은 키워드: ", ev.matched_keywords.map((k) => h("span", { cls: "kw", text: k }))));
     }
     if (it.kind === "component_broader" && (ev.contained || ev.primary_domain)) {
-      out.push(h("div", { cls: "evl", text: "이름 포함 관계: " + (ev.contained || "?") + (ev.primary_domain ? " (하위 컴포넌트의 주 분야: " + ev.primary_domain + ")" : "") }));
+      const viaAlias = typeof ev.matched_alias === "string" && ev.matched_alias && ev.matched_alias !== ev.contained;
+      out.push(h("div", { cls: "evl", text: "이름 포함 관계: " + (ev.contained || "?")
+        + (viaAlias ? " (별칭 " + ev.matched_alias + "로 일치)" : "")
+        + (ev.primary_domain ? " (하위 컴포넌트의 주 분야: " + ev.primary_domain + ")" : "") }));
     }
     if (it.proposer_kind === "human") {
       if (ev.rationale) out.push(h("div", { cls: "evl", text: "제안 사유: " + ev.rationale }));
@@ -319,6 +322,7 @@
     if (it.proposer_kind === "llm") {
       const bits = ["model", "prompt_version"].filter((k) => typeof pd[k] === "string").map((k) => k + "=" + pd[k]);
       if (bits.length) out.push(h("div", { cls: "evl", text: "LLM: " + bits.join(" · ") }));
+      if (typeof ev.reason === "string" && ev.reason) out.push(h("div", { cls: "evl", text: "LLM 근거: " + ev.reason }));
     }
     return out;
   }

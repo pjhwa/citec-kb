@@ -203,6 +203,9 @@ def test_retry_flag_asks_again_and_outcome_is_upserted():
 
 def test_subject_with_an_open_broader_proposal_is_not_asked():
     confirm_domains()
+    with session_scope() as s:
+        for n in (f"{PFX} Oracle RAC", f"{PFX} Oracle"):
+            s.execute(text("INSERT INTO lexicon_terms (canonical, variants) VALUES (:c, '{}') ON CONFLICT DO NOTHING"), {"c": n})
     svc.create_human_proposal("component_broader", f"{PFX} Oracle RAC", f"{PFX} Oracle", "Database", "r", "human")
     f = Fake(parent_rac)
     rep = run([broader(f)])
