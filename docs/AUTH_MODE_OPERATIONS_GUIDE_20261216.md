@@ -508,35 +508,97 @@ SELECT created_at, sub, roles, path, counts, outcome FROM unmask_audit_log ORDER
 
 ---
 
-## 12.5 운영 서버에 코드 반영하기 (MCP 개인 토큰 기능)
+## 12.5 운영 서버 반영 절차 (코드 배포 → 인증 개시 → 롤백)
 
-이 기능의 코드 변경은 `mcp-server/server.py`와 `docker-compose.yml`(환경변수 한 줄), 문서뿐이다. **API·DB 변경과 마이그레이션은 없다.** 이미지 재빌드도 필요 없다(`server.py`가 컨테이너에 읽기 전용 bind-mount, 필요한 `mcp`·`uvicorn`은 현재 이미지에 이미 있음 — 개발 서버 이미지에서 확인, 운영 이미지는 §7과 함께 `docker compose exec mcp python -c "import uvicorn, mcp"`로 확인).
+이 문서의 기능(MCP 개인 토큰, 토큰 일괄 발급)을 운영 서버에 올리는 순서다. **코드 배포(1~3단계)와 인증 개시(4단계)는 분리**한다. 코드를 먼저 올려 두어도 `AUTH_MODE=off`·`MCP_REQUIRE_AUTH`가 꺼져 있으면 사용자 동작은 이전과 같다.
 
-**순서** (켜는 날 §8.2의 2~4단계 직전에 수행. 코드만 먼저 반영해도 `MCP_REQUIRE_AUTH`가 꺼져 있으면 동작은 이전과 같다)
+> 이 절차는 `scripts/git_pull_deploy.sh`와 `docker-compose.yml`을 읽고 정리한 것이며, 운영 서버에서 실행해 본 결과가 아니다. 1단계의 사전 확인에서 막히는 항목이 있으면 거기서 멈추고 원인을 먼저 푼다.
+
+### 반영 대상
+
+| 구분 | 변경 파일 | 영향 |
+|---|---|---|
+| API | `apps/api/app/auth/admin_tokens.py`, `routers/auth_tokens.py` | 일괄 발급 `POST /v1/auth/tokens/bulk` 추가. 개별 발급 동작은 동일 |
+| 웹 | `apps/web/public/admin.html` | bind-mount라 재빌드 불필요. 브라우저는 강제 새로고침(Ctrl+F5) |
+| MCP | `mcp-server/server.py`, `docker-compose.yml` | 개인 토큰 검사(`MCP_REQUIRE_AUTH`) 추가. 꺼져 있으면 기존 동작 |
+| 문서 | 이 문서, `docs/MCP.md` | 동작 영향 없음 |
+
+DB 마이그레이션 없음 · 이미지 재빌드 없음 · 이 반영만으로 `AUTH_MODE`는 켜지지 않는다.
+
+### 1단계. 반영 전 확인 (운영 서버)
 
 ```bash
-cd ~/citec-kb                      # 운영 저장소 (git_pull_deploy.sh의 PROJECT_DIR)
-
-# 1) 코드 반영 — docker-compose.yml 이 바뀌어 기본 배포 스크립트가 "이미지 변경"으로 경고·중단한다.
-#    이번 변경은 env 한 줄이라 이미지 재빌드가 불필요하므로 확인 후 강제 진행한다.
-./scripts/git_pull_deploy.sh --dry-run                       # 먼저 변경 목록 확인
-./scripts/git_pull_deploy.sh --force-image-diff              # pull + api/worker/web/mcp 재시작 + 헬스체크 (실패 시 자동 롤백)
-
-# 2) (배포 스크립트 대신 수동 반영하는 경우)
-#    git pull --ff-only origin main   →   docker compose up -d mcp
-#    ※ `docker compose restart`는 compose의 새 환경변수를 읽지 않는다. env가 바뀐 서비스는 반드시 `up -d`.
-
-# 3) MCP 개인 토큰 필수화는 §8.2 시점에
-echo 'MCP_REQUIRE_AUTH=true' >> .env
-docker compose up -d mcp
-docker compose exec mcp printenv MCP_REQUIRE_AUTH           # true
-curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8577/mcp   # 401
+cd ~/citec-kb                                   # git_pull_deploy.sh의 PROJECT_DIR 기본값
+git status --porcelain                          # 비어 있어야 함(dirty면 배포 스크립트가 중단)
+git remote -v                                   # origin 이 사내 GitHub(code.sdsdev.co.kr)인지
+docker compose exec -T mcp python -c "import mcp, uvicorn; print('ok')"   # MCP 이미지에 필요한 라이브러리
+cp .env .env.bak.$(date +%Y%m%d%H%M)
 ```
 
-- 운영 서버의 원격(`origin`)은 사내 GitHub(`code.sdsdev.co.kr`)다. GitHub.com `pjhwa/citec-kb`의 `main`이 사내 원격에 미러·푸시된 뒤에 위 `git pull`이 받아온다(미러 방식은 이 문서가 확인하지 못했다). 서버가 git에 연결돼 있지 않으면 `scripts/out.sh`(개발)+`scripts/in.sh`(운영) 번들 배포를 쓴다.
-- **롤백**: `.env`에서 `MCP_REQUIRE_AUTH=false`(또는 줄 삭제) → `docker compose up -d mcp`. 코드는 그대로 두어도 된다(꺼져 있으면 기존 동작). 코드 자체를 되돌려야 하면 배포 스크립트의 자동 롤백 또는 `git revert` 후 재배포.
-- 야간 `restart_api_if_idle.sh`(04:00)와 겹치지 않게 한다. mcp 재시작 중에는 AI 클라이언트의 진행 중 호출이 끊긴다.
-- 배포 직후 점검: `docker compose logs --tail=30 mcp`에 `Uvicorn running`(요구 모드) 또는 기존 기동 로그가 보이고 에러가 없는지, `docker compose ps mcp`가 healthy인지.
+- [ ] GitHub.com `pjhwa/citec-kb`의 `main`이 사내 원격에 반영돼 있다(미러 방식은 이 문서가 확인하지 못했다. 반영 전이면 담당자에게 요청).
+- [ ] 서버가 git에 연결돼 있지 않다면 이 절차 대신 `scripts/out.sh`(개발) + `scripts/in.sh`(운영) 번들 배포를 쓴다.
+- [ ] 04:00 `restart_api_if_idle.sh`와 겹치지 않는 시간이다. 인제스트·동의어 마이닝·백필이 도는 중이 아니다(배포 스크립트도 api가 바쁘면 막는다).
+- [ ] 이 시점에 사용자에게 "api·mcp 재시작 약 1~3분, 진행 중 질의 끊김"을 공지했다.
+
+### 2단계. 코드 반영
+
+```bash
+./scripts/git_pull_deploy.sh --dry-run            # 가져올 커밋·변경 파일 목록만 확인
+./scripts/git_pull_deploy.sh --force-image-diff   # pull(--ff-only) → api/worker/web/mcp 재시작 → 헬스체크
+```
+
+- **`--force-image-diff`가 필요한 이유**: 스크립트는 `docker-compose.yml` 변경을 "이미지 재빌드 필요"로 보고 기본적으로 중단한다. 이번 변경은 mcp 환경변수 한 줄이라 재빌드가 필요 없으므로 확인 후 강제 진행한다. 이 플래그로 무시되는 변경이 **compose의 그 한 줄뿐인지** `--dry-run` 출력으로 확인한다(Dockerfile·`requirements*.txt`가 섞여 있으면 중단하고 번들 배포로 전환).
+- 재시작 후 헬스체크가 실패하면 스크립트가 직전 커밋으로 자동 롤백한다(`--no-rollback`을 쓰지 않는다).
+- **알아둘 점**: 스크립트의 `docker compose restart`는 compose 파일의 **새 환경변수를 읽지 않는다.** 그래서 이 단계만으로는 `MCP_REQUIRE_AUTH` 설정이 mcp 컨테이너에 들어가지 않는다. 4단계에서 `up -d mcp`로 적용한다.
+
+### 3단계. 반영 확인 (인증은 아직 꺼진 상태)
+
+```bash
+curl -s http://127.0.0.1:8573/v1/health | head -c 300
+docker compose ps                                  # api, worker, web, mcp 모두 Up/healthy
+docker compose logs --tail=30 api mcp              # 에러 없는지
+
+# 일괄 발급 API가 올라왔는지 — AUTH_MODE=off면 409(정상). 404면 코드가 반영되지 않은 것
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8573/v1/auth/tokens/bulk \
+  -H 'Content-Type: application/json' -d '{"entries":[{"name":"x.y"}],"dry_run":true}'
+```
+
+- [ ] 브라우저에서 `admin.html`을 강제 새로고침 → "접근 제어"에 **"일괄 발급 (부서원 여러 명)"** 펼침이 보인다(`AUTH_MODE=off`이면 발급 버튼이 비활성인 것이 정상).
+- [ ] 기존 기능 회귀 확인: 검색(`search.html`), MCP `kb_search` 1회, `login.html` 열림.
+- [ ] 여기까지가 **코드 배포 완료**다. 인증을 켜는 날까지 이 상태로 둘 수 있다.
+
+### 4단계. 인증 개시 (개시일, §7·§8과 연결)
+
+사전: §7 체크리스트 전체 완료, 부서 공지(§10) 완료, 호스트에서 admin 토큰 2개 발급(§6.2 a).
+
+```bash
+cd ~/citec-kb
+sed -i 's/^AUTH_MODE=.*/AUTH_MODE=apikey/' .env
+grep -q '^MCP_REQUIRE_AUTH=' .env && sed -i 's/^MCP_REQUIRE_AUTH=.*/MCP_REQUIRE_AUTH=true/' .env || echo 'MCP_REQUIRE_AUTH=true' >> .env
+grep -nE '^(AUTH_MODE|MCP_REQUIRE_AUTH)=' .env                 # 두 줄 확인
+
+docker compose up -d api mcp          # restart가 아니라 up -d — 환경변수 변경을 반영해 컨테이너를 재생성
+docker compose exec -T api printenv AUTH_MODE                  # apikey
+docker compose exec -T mcp printenv MCP_REQUIRE_AUTH           # true
+
+curl -s http://127.0.0.1:8573/v1/auth/status | python3 -m json.tool        # "enforced": true
+curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8577/mcp  # 401 (토큰 없는 MCP 연결 거부)
+```
+
+이어서 **§8.3 즉시 확인 7항목**을 실행하고, admin 토큰으로 `admin.html`에 로그인해 **일괄 발급(§6.2.1 ⑩)**으로 부서원 토큰을 발급·전달한다. 전달이 끝날 때까지는 토큰 없는 사용자가 viewer 마스킹으로 보이므로(§4) 발급은 개시 직후 바로 이어서 한다.
+
+### 5단계. 롤백
+
+| 대상 | 방법 | 비고 |
+|---|---|---|
+| MCP 개인 토큰 필수만 해제 | `.env`에서 `MCP_REQUIRE_AUTH=false` → `docker compose up -d mcp` | 코드는 그대로 둬도 됨 |
+| 인증 전체 해제 | `.env`에서 `AUTH_MODE=off`, `MCP_REQUIRE_AUTH=false` → `docker compose up -d api mcp` | 토큰 파일은 그대로 둬도 무해 |
+| 코드 되돌리기 | 2단계에서 자동 롤백됐으면 이미 완료. 수동이면 `git revert <머지 커밋>` 후 재배포 | DB 변경이 없어 DB 되돌림 순서 문제는 없음 |
+| `.env` 복원 | `cp .env.bak.<시각> .env` → `docker compose up -d api mcp` | 1단계의 백업 |
+
+### 반영 후 점검 (24시간)
+- `docker compose logs -f api mcp | grep -E ' 401 | 403 |ERROR'`로 예상 못한 호출자·토큰 오류를 수집한다(§8.4).
+- 안내서 §7 체크 6의 호출자 목록과 대조해 누락 호출자에 토큰을 배정한다.
 
 ---
 
