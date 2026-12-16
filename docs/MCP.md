@@ -204,6 +204,8 @@ claude mcp add --transport http citec-kb http://<서버>:8577/mcp \
 }
 ```
 
+**HTTPS를 쓰는 서버**(`docs/WEB_TLS_OPTION_B_20261216.md`)는 주소가 `https://<도메인>/mcp`(포트 없음)이다. 사내 CA 인증서가 아니면 `NODE_EXTRA_CA_CERTS=<CA 인증서 경로>`를 설정해야 Claude Code가 연결된다.
+
 `X-API-Key: <토큰>` 헤더도 같게 동작한다. `claude mcp list`에서 연결 실패(401)가 보이면 토큰 오타·회수 여부를 `curl -s http://<서버>:8573/v1/auth/me -H "Authorization: Bearer $CITEC_KB_TOKEN"`로 확인한다. `--header` 값은 `~/.claude.json`에 저장되므로 파일 권한을 `600`으로 유지하고 `.mcp.json`은 환경변수 확장 형태로만 커밋한다.
 
 ## 검색 필터 파라미터 (`kb_search` / `kb_query`, `POST /v1/search`·`/v1/query`·`/api/query`)
