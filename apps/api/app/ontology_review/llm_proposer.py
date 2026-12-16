@@ -117,10 +117,15 @@ def _variants(c: Component) -> list[str]:
     return out
 
 
-def _data_line(batch: Sequence[Component]) -> str:
-    payload = [{"component": c.canonical, "variants": _variants(c)} for c in batch]
+def _json_line(payload: Any) -> str:
+    """One-line JSON for a BEGIN_DATA/END_DATA block with `< > ` & U+2028/2029/0085` escaped (shared with the
+    broader stage)."""
     s = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
     return _ESCAPE.sub(lambda m: "\\u%04x" % ord(m.group()), s)
+
+
+def _data_line(batch: Sequence[Component]) -> str:
+    return _json_line([{"component": c.canonical, "variants": _variants(c)} for c in batch])
 
 
 def build_prompt(batch: Sequence[Component], domains: Sequence[str] = DEFAULT_DOMAINS) -> tuple[str, str]:
@@ -260,6 +265,7 @@ class LLMProposer:
         self.domains = tuple(d for d in domains if d not in CROSS_CUTTING_DOMAINS)
         self.last_stats: dict[str, Any] = _new_stats()
         self.last_asks: dict[str, str] = {}
+        self.elapsed = 0.0
 
     def propose(self, components: Sequence[Component], *, exclude_subjects: frozenset[str] = frozenset(),
                 asked_subjects: frozenset[str] = frozenset()) -> list[ProposalDraft]:
@@ -349,4 +355,5 @@ class LLMProposer:
                     proposer_detail={"model": self.model_id, "prompt_version": self.prompt_version},
                     confidence=conf, evidence=evidence, fingerprint_evidence={"rule": RULE_NAME}))
         stats["proposed"] = len(drafts)
+        self.elapsed = self.clock() - started  # shared with the broader stage's deadline (not part of last_stats)
         return drafts

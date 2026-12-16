@@ -72,6 +72,10 @@ class Settings(BaseSettings):
     # Wall-clock budget of the LLM stage of one generate run: no new call starts after it (keep well under the proxy timeout).
     ontology_llm_deadline_seconds: int = Field(default=300, ge=10, le=3600, alias="ONTOLOGY_LLM_DEADLINE_SECONDS")
 
+    # Second LLM stage (spec 14.4): picks a broader (parent) component among the SAME-domain, human-confirmed
+    # components. Needs ONTOLOGY_LLM_ENABLED too. Off by default; shares ONTOLOGY_LLM_MAX_CALLS with the domain stage.
+    ontology_llm_broader_enabled: bool = Field(default=False, alias="ONTOLOGY_LLM_BROADER_ENABLED")
+
     # Off = `python -m app.ontology_review.cli project` refuses to write to Neo4j (dry-run/verify stay allowed).
     ontology_project_enabled: bool = Field(default=False, alias="ONTOLOGY_PROJECT_ENABLED")
 
