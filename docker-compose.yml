@@ -156,6 +156,8 @@ services:
     environment:
       CITEC_KB_BASE_URL: ${CITEC_KB_BASE_URL:-http://api:8000}
       CITEC_KB_TOKEN: ${CITEC_KB_TOKEN:-}
+      # true면 토큰 없는/틀린 MCP 연결을 401로 거부하고, 각자의 토큰을 API로 전달한다(AUTH_MODE 켠 뒤 사용)
+      MCP_REQUIRE_AUTH: ${MCP_REQUIRE_AUTH:-false}
       MCP_HOST: "0.0.0.0"
       MCP_PORT: "8100"
       MCP_TRANSPORT: ${MCP_TRANSPORT:-streamable-http}

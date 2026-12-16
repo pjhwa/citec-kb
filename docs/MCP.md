@@ -150,7 +150,8 @@ CITEC_KB_BASE_URL=http://localhost:8573 python3 mcp-server/test_smoke.py
 | `CITEC_KB_BASE_URL` | `http://api:8000` (compose 내부) | API 베이스 |
 | `MCP_HOST` / `MCP_PORT` | `0.0.0.0` / `8100` | 컨테이너 리스닝 |
 | `MCP_TRANSPORT` | `streamable-http` | 또는 `stdio` |
-| `CITEC_KB_TOKEN` | (빈값) | AUTH 켠 경우 Bearer |
+| `CITEC_KB_TOKEN` | (빈값) | 서버 공용 Bearer. `MCP_REQUIRE_AUTH`가 꺼져 있고 클라이언트가 자격증명을 안 보냈을 때만 쓰인다 |
+| `MCP_REQUIRE_AUTH` | `false` | `true`면 연결 시 `Authorization: Bearer <토큰>` 또는 `X-API-Key`가 필수(없거나 틀리면 401, API 장애 시 503). 각 요청의 자격증명을 API로 그대로 전달해 **사용자별 롤·마스킹·감사**가 적용된다. 공용 `CITEC_KB_TOKEN`으로 대체하지 않는다. stdio 전송에는 적용되지 않는다 |
 | `CONFLUENCE_BASE_URL` | (빈값, API 서버 설정) | Confluence 베이스 URL — 미설정 시 `kb_confluence_*` 도구는 503 오류 반환 |
 | `CONFLUENCE_USERNAME` / `CONFLUENCE_PASSWORD` | (빈값, API 서버 설정) | Confluence Basic Auth 자격 증명 (PAT 아님) |
 
@@ -178,6 +179,32 @@ stdio 예시는 `mcp-server/claude_desktop_stdio.example.json` 참고.
 ```bash
 claude mcp add --transport http citec-kb http://localhost:8577/mcp
 ```
+
+### 개인 토큰으로 연결 (`MCP_REQUIRE_AUTH=true`)
+
+토큰은 운영자에게 받은 **개인 토큰**이다(`docs/AUTH_MODE_OPERATIONS_GUIDE_20261216.md` §6). 환경변수에 두고 헤더로 보낸다.
+
+```bash
+export CITEC_KB_TOKEN='<받은 토큰>'     # ~/.bashrc 등 (chmod 600 파일에서 로드 권장)
+claude mcp add --transport http citec-kb http://<서버>:8577/mcp \
+  --header "Authorization: Bearer $CITEC_KB_TOKEN"
+```
+
+또는 프로젝트 `.mcp.json`(토큰 값은 파일에 적지 않고 환경변수로 확장):
+
+```json
+{
+  "mcpServers": {
+    "citec-kb": {
+      "type": "http",
+      "url": "http://<서버>:8577/mcp",
+      "headers": { "Authorization": "Bearer ${CITEC_KB_TOKEN}" }
+    }
+  }
+}
+```
+
+`X-API-Key: <토큰>` 헤더도 같게 동작한다. `claude mcp list`에서 연결 실패(401)가 보이면 토큰 오타·회수 여부를 `curl -s http://<서버>:8573/v1/auth/me -H "Authorization: Bearer $CITEC_KB_TOKEN"`로 확인한다. `--header` 값은 `~/.claude.json`에 저장되므로 파일 권한을 `600`으로 유지하고 `.mcp.json`은 환경변수 확장 형태로만 커밋한다.
 
 ## 검색 필터 파라미터 (`kb_search` / `kb_query`, `POST /v1/search`·`/v1/query`·`/api/query`)
 

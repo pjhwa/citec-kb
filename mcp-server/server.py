@@ -37,6 +37,34 @@ mcp = FastMCP(
 )
 
 
+# 2026-12-16 — 부서원별 인증. MCP 클라이언트(Claude Code 등)가 연결할 때 보낸
+# Authorization: Bearer / X-API-Key를 API 호출에 그대로 전달해, API가 "누가" 호출했는지
+# (롤·마스킹 단계·감사 이름)를 개인 단위로 판단하게 한다. MCP_REQUIRE_AUTH=true면
+# 자격증명 없는 연결을 MCP 입구에서 401로 거부한다(아래 _AuthGate).
+MCP_REQUIRE_AUTH = os.environ.get("MCP_REQUIRE_AUTH", "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _inbound_credential() -> dict[str, str]:
+    """현재 MCP 요청(streamable-http)이 들고 온 자격증명 헤더. 없거나 stdio면 빈 dict."""
+    try:
+        from mcp.server.lowlevel.server import request_ctx
+
+        req = request_ctx.get().request
+        hdrs = req.headers if req is not None else None
+    except Exception:
+        return {}
+    if hdrs is None:
+        return {}
+    out: dict[str, str] = {}
+    key = (hdrs.get("x-api-key") or "").strip()
+    auth = (hdrs.get("authorization") or "").strip()
+    if key:
+        out["X-API-Key"] = key
+    if auth.lower().startswith("bearer ") and auth[7:].strip():
+        out["Authorization"] = auth
+    return out
+
+
 def _headers(tool: Optional[str] = None) -> dict[str, str]:
     # 2026-10-14 — 운영자 admin 대시보드가 "AI가 MCP로 실제 뭘 조회하는지"를
     # 보여주려면, API 쪽이 이 요청이 MCP에서 왔다는 것과 어느 도구인지를 알아야
@@ -44,6 +72,14 @@ def _headers(tool: Optional[str] = None) -> dict[str, str]:
     h: dict[str, str] = {"Accept": "application/json", "X-Citec-Client": "mcp-server"}
     if tool:
         h["X-Citec-Tool"] = tool
+    inbound = _inbound_credential()
+    if inbound:
+        # 사용자 자격증명이 있으면 서버 공용 토큰보다 항상 우선한다.
+        h.update(inbound)
+        return h
+    if MCP_REQUIRE_AUTH:
+        # 입구에서 거부되므로 정상적으론 도달하지 않는다. 공용 토큰으로 몰래 대체하지 않는다.
+        return h
     if CITEC_KB_TOKEN:
         h["Authorization"] = f"Bearer {CITEC_KB_TOKEN}"
     if CITEC_KB_API_KEY:
@@ -2549,10 +2585,93 @@ async def kb_citec_failure_bucket_coverage(since_days: int = 730, min_count: int
     return "\n".join(lines)
 
 
+_AUTH_OK_TTL = 60.0
+_AUTH_BAD_TTL = 10.0
+
+
+class _AuthGate:
+    """streamable-http ASGI 앞단: 자격증명이 없거나 API가 익명으로 보는 연결을 401로 거부한다.
+
+    검증은 API `GET /v1/auth/me`로 한다(롤 표·JWT 검증을 API 한 곳에 둔다). 결과는 토큰
+    해시 키로 잠깐 캐시한다(성공 60초, 실패 10초). API가 AUTH_MODE=off면 통과시킨다.
+    """
+
+    def __init__(self, app: Any, base_url: Optional[str] = None) -> None:
+        self.app = app
+        self.base_url = base_url
+        self._cache: dict[str, tuple[float, str]] = {}  # key -> (expires_at, "ok"|"bad")
+
+    async def _verify(self, cred: dict[str, str]) -> str:
+        """'ok' | 'bad' | 'down'."""
+        import hashlib
+        import time
+
+        key = hashlib.sha256(json.dumps(cred, sort_keys=True).encode()).hexdigest()
+        now = time.monotonic()
+        hit = self._cache.get(key)
+        if hit and hit[0] > now:
+            return hit[1]
+        try:
+            async with httpx.AsyncClient(
+                base_url=(self.base_url or CITEC_KB_BASE_URL).rstrip("/"), timeout=10.0
+            ) as c:
+                r = await c.get("/v1/auth/me", headers={"Accept": "application/json", **cred})
+            r.raise_for_status()
+            data = r.json()
+        except Exception:
+            return "down"
+        mode = str(data.get("auth_mode") or "off").lower()
+        via = (data.get("principal") or {}).get("auth_via")
+        verdict = "ok" if mode in ("", "off", "disabled", "none") or via not in (None, "anonymous") else "bad"
+        if len(self._cache) > 2000:
+            self._cache.clear()
+        self._cache[key] = (now + (_AUTH_OK_TTL if verdict == "ok" else _AUTH_BAD_TTL), verdict)
+        return verdict
+
+    async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        from starlette.responses import JSONResponse
+
+        hdrs = {k.decode("latin-1").lower(): v.decode("latin-1") for k, v in scope.get("headers", [])}
+        cred: dict[str, str] = {}
+        if (hdrs.get("x-api-key") or "").strip():
+            cred["X-API-Key"] = hdrs["x-api-key"].strip()
+        auth = (hdrs.get("authorization") or "").strip()
+        if auth.lower().startswith("bearer ") and auth[7:].strip():
+            cred["Authorization"] = auth
+        if not cred:
+            resp = JSONResponse(
+                {"error": "authentication required",
+                 "detail": "Authorization: Bearer <token> 또는 X-API-Key 헤더로 개인 토큰을 보내세요."},
+                status_code=401, headers={"WWW-Authenticate": "Bearer"},
+            )
+            await resp(scope, receive, send)
+            return
+        verdict = await self._verify(cred)
+        if verdict == "bad":
+            resp = JSONResponse(
+                {"error": "invalid token", "detail": "토큰이 없거나 틀렸거나 회수되었습니다. 운영자에게 문의하세요."},
+                status_code=401, headers={"WWW-Authenticate": "Bearer"},
+            )
+            await resp(scope, receive, send)
+            return
+        if verdict == "down":
+            resp = JSONResponse({"error": "auth backend unavailable"}, status_code=503)
+            await resp(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 if __name__ == "__main__":
     # streamable-http: Claude Desktop remote / Docker (default)
     # stdio: local Claude Desktop / Claude Code subprocess
     if MCP_TRANSPORT in {"stdio", "std"}:
         mcp.run(transport="stdio")
+    elif MCP_REQUIRE_AUTH:
+        import uvicorn
+
+        uvicorn.run(_AuthGate(mcp.streamable_http_app()), host=MCP_HOST, port=MCP_PORT)
     else:
         mcp.run(transport="streamable-http")
