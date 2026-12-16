@@ -166,7 +166,8 @@ off에서는 `decided_by`·`created_by`·`proposed_by`가 **본문에 적은 문
 | 부서원 전원 | `author` | 개인 토큰 | 사번/계정 기반 실명 식별자, 예 `hong.gildong` |
 | 검수·판정 담당(선임) | `senior` | 개인 토큰 | 동일 |
 | KB 운영자 2명 이상 | `admin` | 개인 토큰 | 동일. **최소 2명**(잠김 방지) |
-| 시스템·자동화(insight-ops, agent-room, ToolBox, MCP 서버) | `author` 하나만 | 시스템 토큰 | `<시스템>@<판>` 예 `insight-ops@v1.4` |
+| 시스템·자동화(insight-ops, agent-room, ToolBox) | `author` 하나만 | 시스템 토큰 | `<시스템>@<판>` 예 `insight-ops@v1.4` |
+| MCP로 연결하는 부서원 | 본인 롤 | **본인 개인 토큰**(웹 로그인과 같은 토큰) | 위 "부서원 전원" 행과 동일 |
 | 크론 중 `/v1/jobs` 호출 | `admin` | 전용 토큰 | `decision-scan@cron` 등. 시스템 이름 형식에는 admin을 줄 수 없으므로 §6.3 참고 |
 
 원칙:
@@ -196,7 +197,12 @@ admin 토큰으로 `admin.html` → "API 토큰 발급"에서 이름·롤을 입
 
 ### 6.3 시스템·자동화 토큰
 - 시스템(ToolBox, insight-ops 등)은 `X-API-Key: <토큰>` 헤더를 보낸다. 토큰 이름을 `created_by`와 같게(`<시스템>@<판>`) 발급하면 일치 경고가 안 뜬다.
-- **MCP 서버**: `docker-compose.yml`은 `CITEC_KB_TOKEN`(Bearer)만 mcp 컨테이너에 넘긴다. 시스템 토큰을 Bearer로도 받으므로 `.env`에 `CITEC_KB_TOKEN=<mcp-server@v1 author 토큰>`을 넣고 `docker compose up -d mcp`로 재시작한다. **MCP를 쓰는 모든 AI 클라이언트가 이 하나의 신원으로 API를 호출**하므로, 롤은 author(biz 보임·원본 불가)로 두고 senior/admin을 주지 않는다. 토큰이 비어 있으면 MCP 질의는 viewer로 떨어져 고객사/호스트명이 가려지는 점에 유의한다.
+- **MCP 서버(개인 토큰 필수 방식, 권장)**: `.env`에 `MCP_REQUIRE_AUTH=true`를 넣고 `docker compose up -d mcp`로 재시작한다(코드 반영은 `server.py` 마운트라 재빌드 불필요, 단 mcp 이미지에 `uvicorn`이 있어야 하며 `mcp` 패키지 의존성에 포함된다).
+  - 동작: MCP 연결 요청마다 `Authorization: Bearer <토큰>` 또는 `X-API-Key`를 검사한다. 헤더가 없거나 API가 익명으로 보는 토큰이면 **401**, 인증 확인용 API(`/v1/auth/me`)가 응답하지 않으면 **503**. 통과한 요청은 **그 사람의 토큰 그대로** API로 전달되므로 롤·마스킹 단계·감사 이름이 개인별로 적용된다(검색 결과의 고객사명 노출 여부, 판정 `decided_by`, `unmask_audit_log`의 `sub` 등).
+  - 서버 공용 `CITEC_KB_TOKEN`은 이 모드에서 **사용되지 않는다**(토큰 없는 사용자를 공용 신원으로 대신 통과시키지 않기 위함). `MCP_REQUIRE_AUTH`를 끄면 이전처럼 공용 토큰 방식으로 돌아간다.
+  - 토큰 검증 결과는 서버가 잠깐 캐시한다(유효 60초, 무효 10초). **토큰을 회수해도 최대 약 1분은 이미 열린 연결이 통과**할 수 있다. 즉시 차단이 필요하면 회수 후 `docker compose restart mcp`.
+  - 토큰 값 자체는 MCP 서버에 저장하지 않는다(메모리 캐시에는 해시만).
+- **MCP 서버(공용 토큰 방식, 대안)**: `MCP_REQUIRE_AUTH`를 쓰지 않으면 `.env`의 `CITEC_KB_TOKEN`에 `mcp-server@v1` author 토큰을 넣는다. **MCP를 쓰는 모든 사용자가 이 하나의 신원으로 API를 호출**하므로 개인별 감사가 안 되고, 토큰 없이 접속하는 누구나 author 수준(고객사명 보임)을 얻는다. 임시로만 쓴다.
 - **`/v1/jobs`를 부르는 크론**(`scripts/decision_scan_cron.sh`): `API_TOKEN`(admin) 환경변수가 필요하다. 이 스크립트의 이름 형식에는 admin을 줄 수 없으니 `decision-scan-cron` 같은 단순 이름으로 `--roles admin --allow-privileged` 발급한다. 크론 환경 파일 권한을 `600`으로.
 - 호출자 목록은 켜기 전에 **반드시 전수 조사**한다(§7 체크 6).
 
@@ -216,7 +222,23 @@ curl -s $KB/v1/auth/me -H "Authorization: Bearer $TOKEN"      # Bearer도 동일
 ```
 `principal.roles`에 기대한 롤이 있고 `auth_via`가 `apikey`이면 정상이다. `anonymous`/`["viewer"]`면 토큰이 인식되지 않은 것이다.
 
-**AI 에이전트(Claude Code 등)에서 MCP 사용**: 공용 MCP 서버를 쓰면 개인 설정은 필요 없다(서버 쪽 `CITEC_KB_TOKEN`이 대신 인증). 개인이 API를 직접 호출하는 도구를 쓸 때만 위 환경변수를 설정한다.
+**Claude Code에서 MCP 연결 (`MCP_REQUIRE_AUTH=true`일 때 필수)**
+```bash
+# 1) 개인 토큰을 환경변수로 (예: chmod 600 ~/.citec-kb.env 에 적고 셸 시작 때 source)
+export CITEC_KB_TOKEN='<운영자에게 받은 개인 토큰>'
+
+# 2) MCP 등록 (한 번만)
+claude mcp add --transport http citec-kb http://<서버>:8577/mcp \
+  --header "Authorization: Bearer $CITEC_KB_TOKEN"
+
+# 3) 확인 — citec-kb가 connected 여야 함. 401이면 토큰 오타·회수
+claude mcp list
+curl -s http://<서버>:8573/v1/auth/me -H "Authorization: Bearer $CITEC_KB_TOKEN"   # 이름·롤 확인
+```
+- 프로젝트 공유 `.mcp.json`에는 토큰 값을 적지 않고 `"headers": {"Authorization": "Bearer ${CITEC_KB_TOKEN}"}`처럼 환경변수 확장만 쓴다(자세한 형식은 `docs/MCP.md`). `.mcp.json`을 커밋해도 토큰은 들어가지 않는다.
+- `--header` 값은 `~/.claude.json`에 평문으로 저장되니 홈 디렉터리 파일 권한(`chmod 600 ~/.claude.json`)을 지키고, 공용 계정·공용 서버에서는 개인 토큰을 등록하지 않는다.
+- 토큰을 교체(rotate)하면 `claude mcp remove citec-kb` 후 새 토큰으로 다시 `add` 한다.
+- 이 토큰으로 MCP 도구가 보는 데이터의 마스킹 단계는 **본인 롤**을 따른다(author는 pii·IP 마스킹, senior/admin도 MCP에서는 원본 보기 토글이 없어 기본 마스킹). 업로드·등록 같은 쓰기 도구도 본인 롤로 판정된다.
 
 **토큰 취급 수칙** (부서 전원)
 - 토큰을 채팅·티켓·위키·소스코드·스크린샷에 남기지 않는다. `.env`·셸 히스토리는 `chmod 600`.
@@ -241,7 +263,7 @@ curl -s $KB/v1/auth/me -H "Authorization: Bearer $TOKEN"      # Bearer도 동일
 - [ ] 4. **`config/auth.json` 권한 `600`**, `.gitignore` 포함 확인. 서버에서 `git pull`하기 전에 백업(추적 해제 커밋이 파일을 지울 수 있다).
 - [ ] 5. **부서원 author 토큰 배포 준비**: 이름 목록을 확정하고, 온톨로지 담당자 명단의 이름과 일치하는지 대조한다. 켠 뒤 admin 화면에서 일괄 발급할 수 있도록 담당자를 정해 둔다.
 - [ ] 6. **API 호출자 전수 조사 → 각 호출자에 토큰 배정**
-  - MCP 서버(`CITEC_KB_TOKEN`), ToolBox/insight-ops/agent-room 등 시스템 등록자, `decision_scan_cron.sh`(`API_TOKEN`), 문서 업로드 도구·`/api/upload` 호출자, 수동 curl 스크립트, 대시보드/모니터링.
+  - MCP 연결 부서원(개인 토큰을 Claude Code에 등록해야 함 — 부서 공지에 포함), ToolBox/insight-ops/agent-room 등 시스템 등록자, `decision_scan_cron.sh`(`API_TOKEN`), 문서 업로드 도구·`/api/upload` 호출자, 수동 curl 스크립트, 대시보드/모니터링.
   - 호출 로그에서 찾는다: admin 화면의 접속 로그 또는 `X-Citec-Client` 별 집계(`EXTERNAL_API.md` §로그). 누락된 호출자는 켠 순간 401/마스킹 증가로 나타난다.
 - [ ] 7. **§5 공백 대응 결정**(네트워크 제한 확인 또는 코드 보강 PR 일정).
 - [ ] 8. **롤백 담당자·절차 확인**(§9). 켠 사람과 되돌릴 수 있는 사람이 같은 시간대에 대기.
@@ -266,8 +288,8 @@ cd /home/citec/dev/citec-kb
 cp .env .env.bak.$(date +%Y%m%d%H%M)
 cp config/auth.json config/auth.json.bak.$(date +%Y%m%d%H%M)
 
-# 2) MCP·크론용 토큰을 .env에 반영(해당 시)
-#    CITEC_KB_TOKEN=<mcp-server@v1 토큰>
+# 2) MCP 개인 토큰 필수화 + 크론 토큰 반영(해당 시)
+echo 'MCP_REQUIRE_AUTH=true' >> .env      # 이미 있으면 값만 수정
 
 # 3) AUTH_MODE 설정
 sed -i 's/^AUTH_MODE=.*/AUTH_MODE=apikey/' .env
@@ -306,7 +328,7 @@ curl -s $KB/v1/health | python3 -m json.tool | grep -A3 masking
 
 기대: (2) 401, (3) 200, (4) admin, (5) 401, (6) 403, (7) `ok: true`.
 웹: `login.html`에서 토큰 입력 → 로그인 상태 표시 → `search.html` 검색 → senior/admin은 "원본 보기" 토글 노출.
-MCP: AI 에이전트에서 `kb_search` 1회, 결과에 고객사명이 가려지지 않는지(author 수준) 확인.
+MCP: (a) 토큰 없이 `curl -s -o /dev/null -w '%{http_code}\n' -X POST http://<서버>:8577/mcp` → 401, (b) 본인 토큰으로 등록한 Claude Code에서 `kb_search` 1회 → 결과 정상, 고객사명 노출은 본인 롤(author는 보임·viewer는 가림)과 일치, (c) `unmask_audit_log`·접속 로그에 공용 이름이 아닌 본인 이름이 남는지 확인.
 시험 쓰기: `created_by`를 `-test`로 끝낸 시험 버킷을 하나 등록해 200 확인(시험 데이터로 저장되어 목록·검색에서 제외됨).
 
 ### 8.4 개시 후 24시간 모니터링
@@ -327,7 +349,7 @@ MCP: AI 에이전트에서 `kb_search` 1회, 결과에 고객사명이 가려지
 | 상황 | 조치 |
 |---|---|
 | 업무 장애(예상 못한 호출자 대량 401, 부서 혼란) | `.env`에서 `AUTH_MODE=off` → `docker compose up -d api mcp`. 토큰 파일은 그대로 둬도 무해(off는 토큰표를 읽지 않음). 원인 정리 후 재시도 |
-| 토큰 유출 | `python3 scripts/issue_system_token.py --revoke <이름>` — 다음 요청부터 401(재시작 불필요). admin 화면에서 발급한 토큰은 화면에서 회수. 이후 `--rotate`로 재발급. 유출된 토큰으로 이뤄진 판정·등록은 감사 이력(`decision_verdicts.auth_via`, `unmask_audit_log`)으로 범위를 확인 |
+| 토큰 유출 | `python3 scripts/issue_system_token.py --revoke <이름>` — 다음 요청부터 API는 401(재시작 불필요). MCP는 검증 캐시 때문에 최대 약 1분 지연되므로 급하면 `docker compose restart mcp`. admin 화면에서 발급한 토큰은 화면에서 회수. 이후 `--rotate`로 재발급. 유출된 토큰으로 이뤄진 판정·등록은 감사 이력(`decision_verdicts.auth_via`, `unmask_audit_log`)으로 범위를 확인 |
 | senior/admin 토큰 유출 | 위와 동일 + `unmask_audit_log`에서 해당 `sub`의 원본 열람 이력을 즉시 조회 |
 | `auth.json`이 깨져 전부 401 | 의도된 동작(회수된 토큰이 캐시에 남지 않게 모든 파일 토큰 거부). 백업으로 복원하거나 JSON 수정. `AUTH_TOKENS_JSON` 환경변수 토큰과 admin 화면 발급 토큰(`data/auth_tokens.json`)은 영향 없음 |
 | 마지막 admin 토큰 분실 | 호스트에서 `issue_system_token.py --roles admin --allow-privileged`로 새로 발급(호스트 접근 권한이 곧 최후 수단) |
@@ -344,7 +366,7 @@ SELECT created_at, sub, roles, path, counts, outcome FROM unmask_audit_log ORDER
 > **[공지] citec-kb 인증(AUTH_MODE) 적용 안내**
 > - 일시: YYYY-MM-DD HH:MM (약 N분, api 재시작 포함)
 > - 무엇이 바뀌나: 앞으로 쓰기·판정·관리 기능은 개인 토큰이 필요합니다. 읽기(검색·질의)는 토큰 없이도 되지만 **토큰이 없으면 고객사명·호스트명까지 마스킹**되어 보입니다.
-> - 해야 할 일: ① 운영자에게 받은 개인 토큰을 `login.html`에서 1회 입력 ② `auth/me`로 이름·롤 확인 ③ 토큰 공유·채팅 게시 금지
+> - 해야 할 일: ① 운영자에게 받은 개인 토큰을 `login.html`에서 1회 입력 ② `auth/me`로 이름·롤 확인 ③ **Claude Code에 MCP 재등록**(`claude mcp add … --header "Authorization: Bearer $CITEC_KB_TOKEN"`, 절차는 안내서 §6.4) ④ 토큰 공유·채팅 게시 금지
 > - 토큰 신청: <담당자/채널>에 사번·이름·필요한 롤(author/senior)을 알려 주세요.
 > - 문제 발생 시: <문의 채널>. "무엇을 했을 때 어떤 코드(401/403)가 나왔는지" 알려 주세요.
 > - 되돌림: 장애 시 운영자가 즉시 이전 상태(off)로 복원합니다.
@@ -362,7 +384,9 @@ SELECT created_at, sub, roles, path, counts, outcome FROM unmask_audit_log ORDER
 | 온톨로지 판정이 거부됨 | 토큰 이름이 분야 담당자 명단의 이름과 불일치 | admin이 명단 이름과 토큰 이름을 맞춤 |
 | 결정 판정 시 `decided_by`가 내가 입력한 이름과 다르다 | 켜지면 서버가 토큰 이름을 사용(정상) | — |
 | `created_by_warning` 응답 | 본문 `created_by`가 토큰 이름과 다름(거부는 아님) | 시스템 토큰 이름을 `created_by`와 맞춤 |
-| MCP 도구 결과가 갑자기 마스킹/401 | MCP 서버의 `CITEC_KB_TOKEN` 비어 있음·회수됨 | `.env` 갱신 후 `docker compose up -d mcp` |
+| Claude Code에서 citec-kb MCP가 연결 실패(401) | 토큰 미등록·오타·회수·`$CITEC_KB_TOKEN` 환경변수가 비어 있는 채로 `add` | `auth/me`로 토큰 확인 후 `claude mcp remove citec-kb` → 다시 `add --header` |
+| MCP 연결이 503 | MCP가 인증 확인용 API에 닿지 못함(api 다운·재시작 중) | api 상태 확인 후 재시도 |
+| MCP 도구 결과가 갑자기 마스킹 | 본인 토큰의 롤이 viewer이거나 토큰 없이 공용 방식(`MCP_REQUIRE_AUTH=false`)으로 접속 | 개인 토큰 롤 확인, `MCP_REQUIRE_AUTH` 값 확인 |
 | 크론 `decision_scan_cron.sh`가 실패 | `API_TOKEN`(admin) 없음 | 크론 환경에 토큰 추가 |
 | admin 화면에서 토큰 발급이 409 | `AUTH_MODE=off` 상태 | 호스트에서 최초 admin 토큰 발급 후 켠 뒤 사용 |
 | 토큰 회수 후에도 접근이 된다 | 읽기는 원래 토큰 없이 열려 있음 | 회수는 쓰기·원본 열람·판정을 막는 것. 읽기는 viewer로 계속 가능 |
