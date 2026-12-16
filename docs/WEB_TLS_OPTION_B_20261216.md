@@ -1,6 +1,6 @@
 # citec-kb HTTPS 제공 — B안(웹 컨테이너 nginx에서 TLS 종단) 설계·분석·구현
 
-작성: 2026-12-16 · 상태: **구현 완료(옵트인), 운영 서버 미적용** · 기본 동작은 바뀌지 않는다.
+작성: 2026-12-16 · 상태: **구현 완료(옵트인), 운영 적용 절차 정리됨(§6–7), 운영 서버 미적용** · 기본 동작은 바뀌지 않는다.
 
 ## 1. 요약
 
@@ -75,51 +75,152 @@ B안을 고른 이유(A안 호스트 프록시, C안 사내 LB와 비교)는 다
 
 **검증하지 못한 것**: 실제 api/mcp 컨테이너와 연결한 end-to-end(가짜 백엔드로 대체), 실제 Claude Code의 HTTPS MCP 연결, 사내 CA 체인 인증서, 운영 서버. 운영 반영 때 §7 체크로 확인한다.
 
-## 6. 적용 전 준비 (운영자)
+## 6. 적용 전 준비 (운영자 결정·확인)
 
-1. **도메인/주소**와 **인증서 종류**를 정한다. 사내 CA 발급 권장. IP로 접속하는 사용자가 있으면 인증서 SAN에 그 IP도 넣는다(없으면 브라우저 경고).
-2. 인증서 파일 준비: 서버 인증서+중간 CA를 이어 붙인 `tls.crt`, 키 `tls.key`.
-3. **호스트 포트 확인**: `ss -ltn | grep -E ':(80|443)\b'`. 443이 점유돼 있으면 `.env`에 `WEB_TLS_PORT=8443` 같이 바꾸고(사용자 URL에 포트가 붙는다), 호스트 80이 점유 중이면 리다이렉트는 쓰지 않는다. 현재 개발 서버는 호스트 80을 다른 프로세스가 쓰고 있다.
-4. **8573/8577을 직접 쓰는 호출자 조사**: API(8573)나 MCP(8577)에 직접 붙는 스크립트·시스템이 있으면 닫기 전에 `https://<도메인>/v1`·`/mcp`로 옮긴다. 모르겠으면 §7의 5단계(평문 포트 닫기)를 **마지막에, 별도로** 한다.
-5. 이 변경은 `docker-compose.yml`을 건드리므로 `git_pull_deploy.sh`에 `--force-image-diff`가 필요하다(`DEPLOY.md`).
+적용 전에 아래를 **모두 정하거나 확인**한다. 하나라도 비면 §7로 가지 않는다.
 
-## 7. 적용 절차 (운영)
+| # | 확인 | 방법 / 기준 |
+|---|---|---|
+| 1 | **접속 주소** 확정 | 도메인(DNS 등록 완료) 권장. IP로만 접속하는 사용자가 있으면 그 IP를 인증서 SAN에 넣어야 한다 |
+| 2 | **인증서** 확보 | 사내 CA 발급 `tls.crt`(서버 인증서 + 중간 CA 순서로 이은 파일)와 `tls.key`. SAN에 위 주소가 모두 포함돼야 한다. 자체 서명은 시험용 |
+| 3 | **호스트 포트** 점유 확인 | `ss -ltn \| grep -E ':(80\|443)\b'`. 443이 점유면 `.env`에 `WEB_TLS_PORT=8443`처럼 지정(사용자 URL에 `:8443`이 붙고, 방화벽도 그 포트를 열어야 한다). 호스트 80이 점유면 리다이렉트는 쓰지 않는다 |
+| 4 | **방화벽** | 사용자 PC → 서버 `443`(또는 `WEB_TLS_PORT`) 허용 |
+| 5 | **8573/8577 직접 호출자** 조사 | API(8573)·MCP(8577)에 직접 붙는 스크립트·시스템·부서원 MCP 설정이 있는지. 접속 로그(admin 화면) 또는 `ss -tnp \| grep -E ':(8573\|8577)'`. 있으면 새 주소로 옮길 계획을 세운다. §7의 5단계(포트 닫기)를 하기 전까지는 기존 주소가 계속 동작한다 |
+| 6 | **클라이언트 신뢰 설정** | 사내 CA가 PC 신뢰 저장소에 이미 있으면 불필요. 없으면 CA 인증서 배포 방법과 `NODE_EXTRA_CA_CERTS` 안내를 준비(§8) |
+| 7 | **운영 서버의 현재 상태** | `git status`가 깨끗한지, `.env` 백업, `docker compose ps`가 모두 healthy인지 |
+| 8 | **일정·담당** | 한가한 시간(야간 `restart_api_if_idle.sh` 04:00, 인제스트·마이닝 시간 제외). 적용자와 롤백 가능한 사람이 같은 시간대에 대기. 부서 공지(5단계에서 주소가 바뀌므로) |
+| 9 | **AUTH_MODE와의 순서** | AUTH_MODE를 켤 예정이면 **HTTPS 적용·확인 후** 켠다(`AUTH_MODE_OPERATIONS_GUIDE_20261216.md` §7 9-1) |
+
+## 7. 운영 서버 적용 절차
+
+전체는 **두 단계로 나눠** 위험을 줄인다. 1~4단계는 **기존 주소를 그대로 둔 채** HTTPS를 *추가*하고, 5단계에서만 평문 외부 경로를 닫는다. 4단계까지는 문제가 생기면 `.env` 한 줄을 지우는 것으로 원복된다.
+
+| 단계 | 하는 일 | 서비스 영향 |
+|---|---|---|
+| 0 | 사전 점검·백업 | 없음 |
+| 1 | 코드 반영(`git_pull_deploy.sh`) | api/worker/web/mcp **재시작**(수십 초) |
+| 2 | 인증서 배치 | 없음 |
+| 3 | TLS 켜기(web 재생성) | web **재생성**(수 초). 기존 평문 주소도 계속 동작 |
+| 4 | 동작 확인 | 없음 |
+| 5 | 평문 외부 경로 닫기·안내(호출자 이전 후) | web/api/mcp 재생성(수십 초) |
+| 6 | 사후 점검 | 없음 |
+
+### 0단계. 사전 점검·백업
 
 ```bash
-# 1) 코드 반영(포트 변수 도입 포함). 아직 TLS는 꺼져 있다 — 동작 변화 없음.
-scripts/git_pull_deploy.sh --dry-run
-scripts/git_pull_deploy.sh --force-image-diff
+cd <운영 프로젝트 디렉터리>
+git status --short                         # 깨끗해야 한다(.gitignore 대상 제외)
+docker compose ps                          # 전부 Up/healthy
+cp -p .env ".env.bak.$(date +%Y%m%d%H%M)"  # 되돌리기용
+ss -ltn | grep -E ':(80|443|8572|8573|8577)\b'   # §6 3번 재확인
+```
 
-# 2) 인증서 배치 (키는 600/640)
-mkdir -p certs && cp <fullchain.pem> certs/tls.crt && cp <key.pem> certs/tls.key
+### 1단계. 코드 반영
+
+`docker-compose.yml`이 바뀐 변경이므로 `--force-image-diff`가 필요하다(`DEPLOY.md`). 이 단계의 변경은 포트 변수 도입뿐이고 기본값이 이전과 같아 **동작은 바뀌지 않는다**. 스크립트는 `docker compose restart`를 쓰므로 새 포트·마운트 설정은 이 단계에서 적용되지 않는다(3단계의 `up -d`에서 적용).
+
+```bash
+scripts/git_pull_deploy.sh --dry-run                   # 가져올 커밋·재시작 대상 확인
+scripts/git_pull_deploy.sh --force-image-diff          # 스크립트가 헬스체크하고 실패 시 롤백
+curl -sf http://127.0.0.1:8572/v1/health | head -c 120 # 정상 확인
+```
+
+### 2단계. 인증서 배치
+
+**`certs/`가 없는 채로 3단계를 하면** docker가 빈 디렉터리를 만들어 마운트하고 nginx가 기동하지 못한다. 반드시 먼저 배치한다.
+
+```bash
+mkdir -p certs
+cp <fullchain.pem> certs/tls.crt           # 서버 인증서 → 중간 CA 순서
+cp <privkey.pem>   certs/tls.key
 chmod 644 certs/tls.crt && chmod 640 certs/tls.key
-#   시험용: scripts/make_tls_cert.sh kb.example.internal 10.0.0.5
 
-# 3) 설정 문법 확인(컨테이너 안 nginx -t 대신 오버레이 병합 + 테스트 기동)
-echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml' >> .env   # 이미 있으면 수정
-docker compose config >/dev/null && echo OK
-docker compose up -d web          # restart가 아니라 up -d (포트·마운트 변경은 재생성 필요)
-docker compose logs --tail 20 web # [emerg] 가 없어야 한다
-
-# 4) 확인
-curl -sS --cacert <CA.pem> https://<도메인>/v1/health
-curl -sS --cacert <CA.pem> -o /dev/null -w '%{http_code}\n' -X POST https://<도메인>/mcp
-curl -sf http://127.0.0.1:8572/v1/health          # 배포 스크립트 헬스체크 경로 유지 확인
+# 파일 자체 점검(서버 인증서와 키가 짝인지, 만료일, SAN)
+diff <(openssl x509 -in certs/tls.crt -noout -pubkey) <(openssl pkey -in certs/tls.key -pubout) && echo "키 일치"
+openssl x509 -in certs/tls.crt -noout -enddate -ext subjectAltName
 ```
 
-5단계(평문 외부 경로 닫기, 호출자 조사 후):
+시험용으로만: `scripts/make_tls_cert.sh <도메인> <IP>`(자체 서명, 기존 파일은 덮어쓰지 않음).
+
+### 3단계. TLS 켜기
 
 ```bash
-cat >> .env <<'EOF'
-WEB_BIND_ADDR=127.0.0.1
-API_BIND_ADDR=127.0.0.1
-MCP_BIND_ADDR=127.0.0.1
-EOF
-docker compose up -d web api mcp     # 포트 바인딩 변경은 재생성이 필요. api 재시작이 진행 중 응답을 끊을 수 있으니 한가한 시간에
-ss -ltn | grep -E ':(8572|8573|8577)\b'   # 127.0.0.1 로만 보여야 한다
+# .env 에 한 줄 추가(이미 COMPOSE_FILE이 있으면 뒤에 :docker-compose.tls.yml 을 덧붙인다)
+echo 'COMPOSE_FILE=docker-compose.yml:docker-compose.tls.yml' >> .env
+# 포트가 기본(443)이 아니면:  echo 'WEB_TLS_PORT=8443' >> .env
+
+docker compose config >/dev/null && echo "설정 병합 OK"
+docker compose up -d web                    # restart 가 아니라 up -d (포트·마운트 변경은 재생성 필요)
+docker compose logs --tail 20 web           # [emerg] 가 없어야 한다
+docker compose ps web                       # 443 이 publish 되어 있는지
 ```
 
-AUTH_MODE를 켤 계획이면 **HTTPS 적용·확인 후 AUTH_MODE 개시** 순서를 권장한다(`AUTH_MODE_OPERATIONS_GUIDE_20261216.md` §7).
+`COMPOSE_FILE`은 `.env`에 두면 `git_pull_deploy.sh` 등 `docker compose`를 쓰는 모든 스크립트가 자동으로 TLS 오버레이를 읽는다. (같은 `.env`가 api 컨테이너에도 전달되지만 이 값은 api가 쓰지 않는다.)
+
+web이 `[emerg] cannot load certificate`로 떠 있지 못하면 → 인증서 경로·권한·짝을 점검하고, 급하면 `.env`의 `COMPOSE_FILE` 줄을 지우고 `docker compose up -d web`으로 원복(§9).
+
+### 4단계. 동작 확인
+
+서버 안과 **사용자 PC에서 각각** 확인한다(PC 확인이 신뢰 설정까지 검증한다).
+
+```bash
+# 서버에서 (CA 파일 지정)
+curl -sS --cacert <CA.pem> https://<도메인>/v1/health | head -c 120
+curl -sS --cacert <CA.pem> -o /dev/null -w '%{http_code}\n' https://<도메인>/                 # 200
+curl -sS --cacert <CA.pem> -o /dev/null -w '%{http_code}\n' -X POST https://<도메인>/mcp      # 4xx(MCP 프로토콜 오류)여도 502/504가 아니면 프록시는 정상
+openssl s_client -connect <도메인>:443 -servername <도메인> </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate
+
+# 평문 경로가 아직 살아 있는지(5단계 전까지는 살아 있어야 한다)
+curl -sf http://127.0.0.1:8572/v1/health >/dev/null && echo "배포 스크립트 헬스체크 경로 OK"
+```
+
+사용자 PC에서는 브라우저로 `https://<도메인>/`을 열어 경고 없이 열리는지, 그리고 Claude Code에서 MCP를 실제로 연결해 본다.
+
+```bash
+claude mcp add --transport http citec-kb-https https://<도메인>/mcp --header "Authorization: Bearer $CITEC_KB_TOKEN"
+claude mcp list        # Connected 여야 한다. 실패하면 NODE_EXTRA_CA_CERTS 와 토큰을 점검
+```
+
+(AUTH_MODE가 꺼져 있으면 `--header`는 없어도 된다.) 확인이 끝나면 시험용 항목은 `claude mcp remove citec-kb-https`로 지운다.
+
+여기까지 통과하지 못하면 **5단계로 가지 않는다.**
+
+### 5단계. 평문 외부 경로 닫기
+
+5단계를 해야 비로소 토큰이 평문으로 다니는 경로가 사라진다. 호출자 이전이 끝나기 전에 하면 기존 호출자가 끊긴다.
+
+1. **부서 공지**: 새 주소(`https://<도메인>/`, MCP는 `https://<도메인>/mcp`), 시행 일시, 기존 `http://<서버>:8577/mcp`가 막힌다는 점, CA 신뢰 설정 방법(§8).
+2. 8573/8577 직접 호출자를 새 주소로 옮겼는지 재확인(§6 5번).
+3. 적용:
+
+```bash
+printf '%s\n' 'WEB_BIND_ADDR=127.0.0.1' 'API_BIND_ADDR=127.0.0.1' 'MCP_BIND_ADDR=127.0.0.1' >> .env
+docker compose up -d web api mcp            # 포트 바인딩 변경은 재생성이 필요. api 재시작은 진행 중 응답을 끊는다
+docker compose ps
+ss -ltn | grep -E ':(8572|8573|8577)\b'     # 모두 127.0.0.1 로만 보여야 한다
+curl -sf http://127.0.0.1:8572/v1/health >/dev/null && echo "호스트 내부 헬스체크 OK"
+```
+
+4. 다른 PC에서 `http://<서버>:8577/mcp`, `http://<서버>:8573/v1/health`가 **접속 거부**되는지, `https://<도메인>/…`은 정상인지 확인한다.
+
+Postgres(8574)·Redis(8575)·Keycloak(8576)·Neo4j(8578/8579)는 이번 범위에서 바꾸지 않았다. 외부에 열려 있어야 하는 이유가 없으면 방화벽으로 막을 것을 권장한다(별도 결정).
+
+### 6단계. 사후 점검 (24시간)
+
+- 적용 직후·1시간 후·다음 날: `docker compose ps`, `docker compose logs --tail 100 web`에서 `[error]`(특히 `ssl`, `upstream`), `curl https://<도메인>/v1/health`.
+- 사용자 문의(인증서 경고, MCP 연결 실패)를 모아 원인을 구분한다: 신뢰 설정 누락 / 이전 주소 사용 / 토큰.
+- 인증서 **만료일을 달력에 등록**한다(만료되면 전 클라이언트가 실패한다). 갱신 방법은 §9.
+- `AUTH_MODE` 개시 일정이 있다면 지금부터 진행 가능(`AUTH_MODE_OPERATIONS_GUIDE_20261216.md` §12.5).
+- 정상이면 `index.html`의 `mcp-remote` 고정 예시(IP·`--allow-http`)를 새 주소로 정리하는 후속 작업을 잡는다(§8).
+
+### 단계별 롤백 요약
+
+| 시점 | 되돌리는 법 |
+|---|---|
+| 1단계 이후 | `git_pull_deploy.sh`가 헬스체크 실패 시 자동 롤백. 수동이면 이전 커밋으로 되돌려 재배포 |
+| 2~4단계 | `.env`에서 `COMPOSE_FILE` 줄(필요 시 `WEB_TLS_PORT`)을 지우고 `docker compose up -d web`. 기존 평문 주소는 계속 동작 중이었으므로 사용자 영향 없음 |
+| 5단계 | `.env`의 `*_BIND_ADDR` 세 줄을 지우고 `docker compose up -d web api mcp`. 기존 평문 주소가 다시 열린다 |
+| 전부 | `.env.bak.<시각>`로 복원 후 `docker compose up -d`. 데이터·DB 변경이 없으므로 복구할 데이터는 없다 |
 
 ## 8. 클라이언트 안내
 
