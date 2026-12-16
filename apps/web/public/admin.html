@@ -807,6 +807,34 @@
       <button type="button" class="ghost" id="tokHide">닫기</button>
     </div>
     <span id="tokMsg" class="meta"></span>
+    <details id="bulkBox" style="margin-top:12px">
+      <summary><strong>일괄 발급 (부서원 여러 명)</strong></summary>
+      <p class="meta" style="margin:6px 0">
+        한 줄에 한 명: <code>이름</code> 또는 <code>이름,롤</code> 또는 <code>이름,롤,메모</code> (쉼표·탭 구분, 스프레드시트 붙여넣기 가능, <code>#</code>로 시작하는 줄은 무시).
+        이름은 영문/숫자로 시작하고 <code>[A-Za-z0-9._@-]</code>만 가능(한글 불가). 롤을 비우면 아래 기본 롤. 최대 200명.
+        <b>먼저 "검증"</b>으로 오류를 확인한 뒤 발급하세요. 토큰은 발급 결과에 <b>한 번만</b> 표시됩니다.
+      </p>
+      <textarea id="bulkText" rows="8" style="width:100%;font-family:var(--font-mono,monospace)" placeholder="hong.gildong&#10;kim.cs,author,인프라파트&#10;park.sr,senior,검수 담당"></textarea>
+      <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px;align-items:center">
+        <label class="meta">기본 롤
+          <select id="bulkRole"><option value="author">author</option><option value="viewer">viewer</option><option value="senior">senior</option><option value="admin">admin</option></select>
+        </label>
+        <label class="toggle"><input type="checkbox" id="bulkRotate"/> 이미 있는 이름은 기존 토큰 교체</label>
+        <button type="button" class="ghost" id="bulkCheck">검증</button>
+        <button type="button" id="bulkIssue">일괄 발급</button>
+        <span id="bulkMsg" class="meta"></span>
+      </div>
+      <div id="bulkResult" style="display:none;margin-top:8px;padding:8px;border:1px solid var(--border);border-radius:8px">
+        <div class="meta" id="bulkNote"></div>
+        <table class="tbl"><thead><tr><th>이름</th><th>롤</th><th>결과</th><th>토큰 / 사유</th></tr></thead><tbody id="bulkBody"></tbody></table>
+        <div style="display:flex;gap:6px;margin-top:6px">
+          <button type="button" class="ghost" id="bulkCopy">토큰 전체 복사 (이름&#9;토큰)</button>
+          <button type="button" class="ghost" id="bulkCsv">CSV 저장</button>
+          <button type="button" class="ghost" id="bulkHide">닫기(토큰 지움)</button>
+        </div>
+        <div class="meta">CSV·복사본에는 토큰 원문이 들어 있습니다. 전달 후 즉시 삭제하고 채팅·메일에 붙이지 마세요.</div>
+      </div>
+    </details>
   </div>
         <div class="card">
       <strong>Quick links</strong>
@@ -1712,6 +1740,60 @@ $("tokCard").addEventListener("click", async (ev) => {
   refreshTokens();
 });
 refreshTokens();
+
+// ---- 일괄 발급 ----
+let bulkIssued = [];   // [{name, roles, token}] — 이 화면에서만 보관, 닫기로 폐기
+function parseBulk() {
+  const defRole = $("bulkRole").value;
+  return $("bulkText").value.split(/\r?\n/).map((l) => l.trim()).filter((l) => l && !l.startsWith("#")).map((l) => {
+    const p = l.split(/[,\t]/).map((x) => x.trim());
+    return { name: p[0], role: p[1] || defRole, note: p.slice(2).join(",").trim() || null };
+  });
+}
+async function bulkRun(dry) {
+  const entries = parseBulk();
+  if (!entries.length) { $("bulkMsg").textContent = "입력된 이름이 없습니다"; return; }
+  if (entries.length > 200) { $("bulkMsg").textContent = "한 번에 최대 200명입니다 (" + entries.length + "명)"; return; }
+  const priv = entries.filter((e) => e.role === "senior" || e.role === "admin");
+  if (!dry && priv.length && !confirm(priv.length + "명이 senior/admin(사람용 권한)입니다. 정말 발급할까요?")) return;
+  if (!dry && !confirm(entries.length + "명의 토큰을 발급합니다. 계속할까요?")) return;
+  $("bulkMsg").textContent = dry ? "검증 중…" : "발급 중…";
+  const r = await CitecAuth.apiFetch(TOK_API + "/bulk", { method: "POST", body: {
+    entries, allow_privileged: priv.length > 0, rotate: $("bulkRotate").checked, dry_run: dry } });
+  if (r.status === 401 || r.status === 403) { $("bulkMsg").textContent = "관리자 권한 필요"; return; }
+  if (!r.ok) { $("bulkMsg").textContent = await regDetail(r); return; }
+  const d = await readJson(r, TOK_API + "/bulk");
+  const label = { issued: "발급됨", rotated: "교체됨", ok: "발급 가능", error: "오류" };
+  bulkIssued = d.results.filter((x) => x.token).map((x) => ({ name: x.name, roles: x.roles, token: x.token }));
+  $("bulkBody").innerHTML = d.results.map((x) =>
+    '<tr><td>' + esc(x.name) + '</td><td>' + esc((x.roles || []).join(",")) + '</td><td>' + esc(label[x.status] || x.status) +
+    '</td><td>' + (x.token ? '<code style="word-break:break-all;user-select:all">' + esc(x.token) + '</code>' : esc(x.detail || "")) + '</td></tr>').join("");
+  $("bulkNote").textContent = (d.dry_run ? "검증 결과(발급 안 됨): " : "발급 결과: ") +
+    "성공 " + (d.issued + d.rotated + d.results.filter((x) => x.status === "ok").length) + " · 오류 " + d.failed;
+  $("bulkResult").style.display = "block";
+  $("bulkCopy").disabled = $("bulkCsv").disabled = !bulkIssued.length;
+  $("bulkMsg").textContent = dry ? "검증 완료" : "발급 완료";
+  if (!dry) {
+    // 성공한 줄은 입력에서 지우고 실패한 줄만 남겨 수정 후 다시 발급할 수 있게 한다
+    // 결과는 입력 순서와 같으므로 이름이 아니라 순번으로 실패 줄을 고른다(같은 이름이 두 줄이어도 성공 줄은 지워진다)
+    $("bulkText").value = entries.filter((e, i) => d.results[i] && d.results[i].status === "error").map((e) => [e.name, e.role, e.note || ""].join(",").replace(/,$/, "")).join("\n");
+    refreshTokens();
+  }
+}
+$("bulkCheck").onclick = () => bulkRun(true);
+$("bulkIssue").onclick = () => bulkRun(false);
+$("bulkCopy").onclick = async () => {
+  try { await navigator.clipboard.writeText(bulkIssued.map((x) => x.name + "\t" + x.token).join("\n")); $("bulkMsg").textContent = "복사됨"; }
+  catch (e) { $("bulkMsg").textContent = "복사 실패 — CSV 저장을 사용하세요"; }
+};
+$("bulkCsv").onclick = () => {
+  const csv = "name,role,token\n" + bulkIssued.map((x) => [x.name, x.roles.join("|"), x.token].join(",")).join("\n") + "\n";
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+  a.download = "citec-kb-tokens-" + new Date().toISOString().slice(0, 10) + ".csv";
+  document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(a.href);
+};
+$("bulkHide").onclick = () => { bulkIssued = []; $("bulkBody").innerHTML = ""; $("bulkResult").style.display = "none"; };
 
 $("btnRefresh").onclick = () => { refresh(); refreshSynonyms(); refreshRegistrants(); refreshScanCfg(); refreshCron(); refreshTokens(); refreshBuckets(); refreshMining(); refreshSynCounts(); refreshOntology(); refreshBackups(); if (!$("u-api").hidden) refreshApiUsage(); };
 

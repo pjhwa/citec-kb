@@ -83,8 +83,8 @@ def list_tokens() -> list[dict[str, Any]]:
     return sorted(out, key=lambda r: (r["source"], r["name"]))
 
 
-def issue(name: str, roles: list[str], allow_privileged: bool, note: str | None,
-          rotate: bool, issued_by: str) -> dict[str, Any]:
+def _check(name: str, roles: list[str], allow_privileged: bool) -> str:
+    """Validate an issue request; return the stripped name or raise TokenError."""
     name = (name or "").strip()
     if not NAME_RE.match(name):
         raise TokenError(422, "이름은 영문/숫자로 시작하고 [A-Za-z0-9._@-]만 쓸 수 있습니다(최대 128자). 예: insight-ops@v1.4")
@@ -96,29 +96,88 @@ def issue(name: str, roles: list[str], allow_privileged: bool, note: str | None,
             raise TokenError(422, "senior/admin 토큰은 사람용입니다. allow_privileged=true를 명시해야 발급됩니다.")
         if "@" in name:
             raise TokenError(422, "시스템 형식 이름(<시스템>@<판>)에는 senior/admin을 줄 수 없습니다.")
+    return name
+
+
+def _mint(data: dict[str, Any], table: dict[str, Any], name: str, roles: list[str], note: str | None,
+          rotate: bool, issued_by: str, now: str) -> tuple[str, str, bool]:
+    """Add one token to `data` (not written). Returns (raw token, digest key, rotated)."""
+    mine = {k for k, v in data["tokens"].items() if v.get("name") == name}
+    elsewhere = [k for k, p in table.items() if p.name == name and k not in mine]
+    if elsewhere:
+        raise TokenError(409, f"'{name}'은(는) config/auth.json 또는 환경변수에 이미 있습니다. 호스트에서 scripts/issue_system_token.py로 관리하세요.")
+    if mine and not rotate:
+        raise TokenError(409, f"'{name}' 토큰이 이미 있습니다. 교체하려면 rotate=true(기존 토큰은 즉시 폐기됩니다).")
+    for k in mine:
+        del data["tokens"][k]
+    token = secrets.token_urlsafe(32)
+    key = token_digest(token)
+    data["tokens"][key] = {
+        "sub": name, "name": name, "roles": sorted(roles), "note": (note or "").strip() or None,
+        "created_by": issued_by, "created_at": now,
+    }
+    return token, key, bool(mine)
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def issue(name: str, roles: list[str], allow_privileged: bool, note: str | None,
+          rotate: bool, issued_by: str) -> dict[str, Any]:
+    name = _check(name, roles, allow_privileged)
     fh = _locked()
     try:
         data = _read()
-        table = _build_token_table()
-        mine = {k for k, v in data["tokens"].items() if v.get("name") == name}
-        elsewhere = [k for k, p in table.items() if p.name == name and k not in mine]
-        if elsewhere:
-            raise TokenError(409, f"'{name}'은(는) config/auth.json 또는 환경변수에 이미 있습니다. 호스트에서 scripts/issue_system_token.py로 관리하세요.")
-        if mine and not rotate:
-            raise TokenError(409, f"'{name}' 토큰이 이미 있습니다. 교체하려면 rotate=true(기존 토큰은 즉시 폐기됩니다).")
-        for k in mine:
-            del data["tokens"][k]
-        token = secrets.token_urlsafe(32)
-        key = token_digest(token)
-        data["tokens"][key] = {
-            "sub": name, "name": name, "roles": sorted(roles), "note": (note or "").strip() or None,
-            "created_by": issued_by, "created_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        }
+        token, key, rotated = _mint(data, _build_token_table(), name, roles, note, rotate, issued_by, _now())
         _write(data)
     finally:
         fh.close()
     return {"token": token, "name": name, "roles": sorted(roles), "fingerprint": key[len(HASH_PREFIX):len(HASH_PREFIX) + 12],
-            "rotated": bool(mine)}
+            "rotated": rotated}
+
+
+def issue_many(entries: list[dict[str, Any]], allow_privileged: bool, rotate: bool, dry_run: bool,
+               issued_by: str) -> list[dict[str, Any]]:
+    """Issue many tokens under one lock and one file write. Per-entry failures don't block the rest.
+
+    Each result: {name, roles, status: issued|rotated|ok(dry_run)|error, token?, fingerprint?, detail?}.
+    """
+    fh = _locked()
+    try:
+        data = _read()
+        table = _build_token_table()
+        now = _now()
+        seen: set[str] = set()
+        results: list[dict[str, Any]] = []
+        changed = False
+        for e in entries:
+            raw_name = (e.get("name") or "").strip()
+            roles = [e.get("role") or "author"]
+            row: dict[str, Any] = {"name": raw_name, "roles": sorted(roles)}
+            try:
+                name = _check(raw_name, roles, allow_privileged)
+                if name in seen:
+                    raise TokenError(422, f"'{name}'이(가) 요청 안에 중복되었습니다.")
+                seen.add(name)
+                if dry_run:
+                    # same conflict rules as a real issue, against a throwaway copy
+                    probe = {"tokens": dict(data["tokens"])}
+                    _mint(probe, table, name, roles, e.get("note"), rotate, issued_by, now)
+                    row["status"] = "ok"
+                else:
+                    token, key, rotated = _mint(data, table, name, roles, e.get("note"), rotate, issued_by, now)
+                    changed = True
+                    row.update(status="rotated" if rotated else "issued", token=token,
+                               fingerprint=key[len(HASH_PREFIX):len(HASH_PREFIX) + 12])
+            except TokenError as err:
+                row.update(status="error", detail=err.detail)
+            results.append(row)
+        if changed:
+            _write(data)
+    finally:
+        fh.close()
+    return results
 
 
 def revoke(name: str) -> int:
