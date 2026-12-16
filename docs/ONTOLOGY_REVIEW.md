@@ -393,6 +393,52 @@ MATCH ()-[r:IN_DOMAIN|BROADER {tag:'CONFIRMED'}]->() DELETE r;
 
 `.env`에서 해당 플래그를 `false`로 바꾸고 `docker compose up -d api`. 화면과 API는 404(기능 꺼짐)가 되고, 데이터(제안·판정 이력)는 그대로 남는다.
 
+### 추가 기능 적용 (2026-12-16: 화면 입력·바로잡기·상하위 제안)
+
+앞의 1~7단계가 끝난 환경에 아래 기능을 더한다. **마이그레이션과 환경변수 변경은 필요 없고**(스키마는 `20261215_0028` 그대로), 배포하면 바로 쓸 수 있다. 상하위 LLM 단계만 별도 플래그(기본 꺼짐)다.
+
+**1) 배포 (api만 재시작):**
+```bash
+cd ~/citec-kb
+scripts/git_pull_deploy.sh --dry-run
+scripts/git_pull_deploy.sh -y --services "api"      # 이미지 관련 파일이 diff에 있다고 중단하면 --force-image-diff (앞 단계와 같은 이유)
+docker compose exec -T api python -m alembic current  # 20261215_0028 (head), 변화 없음
+curl -s 'http://localhost:8573/v1/ontology/components?q=Oracle' | head -c 300   # 컴포넌트 검색이 보이면 새 코드 적용됨
+```
+`ontology.html`의 JS/CSS가 바뀌었으므로 브라우저는 **강력 새로고침(Ctrl+F5)** 한다.
+
+**배포로 달라지는 동작 (알고 있어야 하는 것):**
+- `POST /v1/ontology/proposals`: 렉시콘에 없는 컴포넌트·상위 값, 비활성 분야는 이제 **400**. 기존에 저장된 제안은 그대로다.
+- 바로잡기(`/correct`)는 교체 값의 분야에 **활성 담당자가 없으면 409**(기존 제안은 건드리지 않음). 먼저 담당자를 등록한다.
+- 별칭 상위 규칙은 `generate`에서 **항상 켜져 있다**. 이전에 상위 후보가 없던 컴포넌트에만 새 상위 제안이 생기고, 이미 열린/확정된 상위가 있는 컴포넌트는 건드리지 않는다. (dry-run으로 건수를 먼저 본다.)
+
+**2) 전문가가 하는 일 (쉬운 순서):**
+1. `ontology.html`에서 자기 분야 탭을 연다. 카드마다 **확정 / 반려 / 바로잡기**를 고른다.
+   - 맞으면 **확정**. 틀렸으면 **바로잡기**: 올바른 분야(또는 올바른 상위)를 고르고 사유를 쓰면, 틀린 제안은 반려(또는 확정은 철회)되고 올바른 값이 새 제안으로 해당 분야 담당자에게 간다. 교체 값의 분야에 담당자가 없으면(화면에 "담당자 없음") 먼저 담당자를 등록한다.
+   - 단순히 필요 없는 제안이면 **반려**(사유 필수).
+2. 목록에 없는 새 사실(예: Redis는 Database)은 상단 **"+ 새 제안"**: 종류(분야 소속/상위 컴포넌트) → 컴포넌트를 검색해서 고르고 → 값 → 사유. 제안은 해당 분야 담당자 큐로 가고 거기서 확정한다. 컴포넌트는 반드시 목록(검색 결과)에서 골라야 한다.
+3. 목록 상단 필터(종류·제안자·이름 검색)로 분야 소속/상위, 규칙/LLM/사람 제안을 나눠 본다.
+4. **상하위는 분야가 확정된 뒤에 가장 잘 쌓인다.** 분야를 먼저 확정하면 LLM 상하위 단계(아래)가 같은 분야 안에서 상위를 제안한다.
+
+**3) 상하위 제안 만들기 (운영자):**
+```bash
+# 별칭 규칙 (LLM 없이). 먼저 건수 확인
+docker compose exec -T api python -m app.ontology_review.cli generate --dry-run --no-llm
+docker compose exec -T api python -m app.ontology_review.cli generate --no-llm
+curl -s 'http://localhost:8573/v1/ontology/proposals?kind=component_broader&status=proposed&limit=5'   # 상위 제안 확인
+```
+LLM 상하위 단계(선택, **분야 확정이 어느 정도 쌓인 뒤**):
+```bash
+echo 'ONTOLOGY_LLM_BROADER_ENABLED=true' >> .env      # ONTOLOGY_LLM_ENABLED=true 는 이미 켜져 있어야 한다
+docker compose up -d api                              # 환경변수는 재생성해야 반영된다
+docker compose exec -T -e ONTOLOGY_LLM_MAX_CALLS=1 api python -m app.ontology_review.cli generate
+```
+- `-e`를 빼면 컨테이너에 설정된 값(기본 20)이 쓰인다. 처음에는 반드시 `-e ONTOLOGY_LLM_MAX_CALLS=1`.
+- 출력의 `broader:` 통계(호출 수, 제안 수, null, discarded)를 확인하고, 제안 품질을 화면에서 본 뒤 호출 수를 단계적으로 올린다. 실제 LLM 호출은 개발·운영 어디서도 검증된 적이 없다.
+- 분야가 **확정된** 컴포넌트가 같은 분야에 2개 이상일 때만 질문한다(후보가 같은 분야의 확정 컴포넌트뿐이기 때문). 분야 확정이 없으면 호출 수는 0이다.
+
+**4) 롤백:** 스크립트가 헬스체크 실패 시 직전 커밋으로 자동 복구한다. LLM 상하위 단계는 `.env`의 `ONTOLOGY_LLM_BROADER_ENABLED=false` 후 `docker compose up -d api`. 이미 생성된 제안은 화면에서 반려하면 된다(삭제 기능은 없다).
+
 ### 알려진 제약 요약
 
 - `AUTH_MODE=off`: 확정자 이름이 자기 신고. 인증을 켜야 분야 권한이 실제로 강제된다.
