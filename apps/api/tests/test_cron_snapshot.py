@@ -62,3 +62,26 @@ def test_json_null_error_field_is_not_an_error():
     assert cs.has_error('{"status":"failed","error":"boom"}')
     assert cs.has_error("ERROR: curl failed")
     assert cs.has_error("Traceback (most recent call last):")
+
+
+def test_latest_run_success_clears_old_failure(tmp_path):
+    """실행별 로그가 있으면 최신 실행 결과만 상태를 결정한다 (과거 실패는 ok를 막지 않는다)."""
+    now = datetime.now().astimezone()
+    logs = tmp_path / "logs"
+    logs.mkdir()
+    script = tmp_path / "job.sh"
+    script.write_text('LOG_DIR=x\nrun >> "${LOG_DIR}/job_${STAMP}.log"\n')
+    script.chmod(0o755)
+    for name, text, age in (("job_1.log", "❌ 실패\n", 30), ("job_2.log", "done\n", 1)):
+        f = logs / name
+        f.write_text(text)
+        t = now.timestamp() - age * 60
+        os.utime(f, (t, t))
+    main = logs / "j.log"
+    main.write_text("❌ 실패\ndone\n")  # append 로그 꼬리에는 과거 실패가 남아 있다
+    os.utime(main, (now.timestamp() - 60, now.timestamp() - 60))
+    line = f"*/5 * * * * {script} >> {main} 2>&1"
+    assert cs.build(line, logs, now)["jobs"][0]["status"] == "ok"
+    # 최신 실행이 실패면 failed
+    (logs / "job_2.log").write_text("Traceback\n")
+    assert cs.build(line, logs, now)["jobs"][0]["status"] == "failed"

@@ -8,7 +8,8 @@ Per job: schedule, command, log file (from the `>> file` redirect), log mtime/si
 lines, whether the script is running now, the schedule's most recent expected run, and a
 status:  running | ok | failed | missed | unknown
   missed  = the log was not touched since the most recent expected run (>10 min ago)
-  failed  = an error marker (❌, Traceback, ERROR, 실패, 비정상 종료) in the log tail
+  failed  = an error marker (❌, Traceback, ERROR, 실패, 비정상 종료) in the log tail; when per-run
+            logs exist, only the most recent run decides (a later successful run clears it)
   unknown = the job has no log redirect, so nothing can be said about it
 Exit codes are not recorded by cron; "failed" is a log heuristic.
 History: recent timestamped logs (`<prefix>_<STAMP>.log`) when the script writes them.
@@ -225,6 +226,13 @@ def build(crontab_text: str, logs_dir: Path, now: datetime) -> dict:
             entry["last_lines"] = [ln[:300] for ln in tail[-3:]]
             error = any(has_error(ln) for ln in tail)
             mtime = datetime.fromtimestamp(st.st_mtime).astimezone()
+            # 가장 최근 실행이 성공했으면 과거 실패 흔적(append 로그 꼬리)은 무시한다:
+            # 실행별 로그(history)가 있으면 최신 실행의 결과가 상태를 결정한다.
+            hist = entry["history"]
+            if hist:
+                h_mtime = datetime.fromisoformat(hist[0]["mtime"])
+                if abs((mtime - h_mtime).total_seconds()) <= MISSED_GRACE.total_seconds():
+                    error = bool(hist[0]["error"])
         else:
             mtime = None
         expected = prev_expected(j["sched"], now) if j["sched"] else None
